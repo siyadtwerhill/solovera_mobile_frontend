@@ -1,0 +1,386 @@
+================================================================================
+REPORTS — BACKEND CODE (Laravel / ShopHelper)
+================================================================================
+
+--------------------------------------------------------------------------------
+1. ROUTES — ShopHelper/routes/api.php (inside auth:sanctum + active group)
+--------------------------------------------------------------------------------
+
+
+    Route::middleware(['auth:sanctum', 'active'])->group(function () {
+        Route::get('/dashboard', DashboardController::class);
+        Route::get('/reports/catalog', [ReportsController::class, 'catalog']);
+        Route::get('/reports/{report}/export', [ReportsController::class, 'export']);
+        Route::get('/reports/{report}', [ReportsController::class, 'show']);
+
+        Route::post('/logout', [AuthController::class, 'logout']);
+
+--------------------------------------------------------------------------------
+2. CONTROLLER — ShopHelper/app/Http/Controllers/Api/ReportsController.php (full file)
+--------------------------------------------------------------------------------
+
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Traits\ResolvesShop;
+use Carbon\Carbon;
+use Illuminate\Database\Query\Builder;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Symfony\Component\HttpFoundation\StreamedResponse;
+
+class ReportsController extends Controller
+{
+    use ResolvesShop;
+
+    private const CATALOG = [
+        'sales' => ['permission' => 'reports.sales.view', 'reports' => [
+            'sales-summary' => 'Sales summary', 'sales-by-branch' => 'Sales by branch', 'sales-by-cashier' => 'Sales by cashier',
+            'sales-by-payment' => 'Sales by payment method', 'sales-by-hour' => 'Sales by hour', 'sales-by-weekday' => 'Sales by weekday', 'sales-by-month' => 'Sales by month',
+            'top-products' => 'Top products', 'bottom-products' => 'Bottom products', 'category-performance' => 'Sales by category', 'brand-performance' => 'Sales by brand',
+            'discounts' => 'Discounts and negotiated prices', 'voids' => 'Voids', 'returns' => 'Returns', 'refunds' => 'Refunds',
+        ]],
+        'products' => ['permission' => 'reports.products.view', 'reports' => ['product-performance' => 'Product performance', 'price-changes' => 'Product price changes']],
+        'inventory' => ['permission' => 'reports.inventory.view', 'reports' => [
+            'stock-valuation' => 'Stock valuation', 'low-stock' => 'Low and out of stock', 'dead-stock' => 'Dead stock',
+            'stock-movements' => 'Stock movement ledger', 'stocktake-variance' => 'Stocktake variance', 'writeoffs' => 'Write-offs and adjustments', 'transfers' => 'Stock transfers',
+        ]],
+        'purchasing' => ['permission' => 'reports.purchasing.view', 'reports' => ['purchases' => 'Purchases by supplier', 'supplier-returns' => 'Supplier returns', 'supplier-balances' => 'Supplier balances']],
+        'customers' => ['permission' => 'reports.customers.view', 'reports' => ['receivables-aging' => 'Receivables aging', 'top-customers' => 'Top customers', 'customer-balances' => 'Customer balances', 'payments-collected' => 'Payments collected']],
+        'finance' => ['permission' => 'reports.finance.view', 'reports' => [
+            'expenses' => 'Expenses by category', 'expense-budgets' => 'Expenses vs budgets', 'recurring-expenses' => 'Recurring expenses due',
+            'reimbursements' => 'Owner reimbursements', 'register-variance' => 'Cash register variance', 'bank-balances' => 'Bank balances',
+            'bank-movements' => 'Bank movements', 'profit-loss' => 'Profit and loss',
+        ]],
+        'attendance' => ['permission' => 'attendance.report.view', 'module' => 'attendance', 'reports' => ['attendance-summary' => 'Attendance summary', 'leave-summary' => 'Leave requests', 'leave-balances' => 'Leave balances', 'leave-approvals' => 'Leave approvals queue', 'attendance-corrections' => 'Attendance corrections']],
+    ];
+
+    public function catalog(Request $request)
+    {
+        $shop = $this->shop($request);
+        $user = $request->user();
+        if (! $user->isShopOwner() && ! $user->isSuperAdmin()) {
+            app(\Spatie\Permission\PermissionRegistrar::class)->setPermissionsTeamId($shop->id);
+        }
+
+        $families = collect(self::CATALOG)->map(function ($family, $key) use ($user, $shop) {
+            $allowed = $user->isShopOwner() || $user->isSuperAdmin() || $user->can($family['permission']);
+            $enabled = $shop->hasModule($family['module'] ?? 'reports');
+            $reports = collect($family['reports']);
+            if ($user->isStaff() && ! $user->isBranchHead()) {
+                $ownActivity = ['sales-summary', 'sales-by-payment', 'sales-by-hour', 'sales-by-weekday', 'sales-by-month', 'discounts', 'voids', 'top-products', 'bottom-products', 'product-performance', 'category-performance', 'brand-performance', 'attendance-summary', 'leave-summary', 'leave-balances'];
+                $reports = $reports->filter(fn ($label, $slug) => in_array($slug, $ownActivity, true));
+            }
+            return ['key' => $key, 'label' => ucfirst($key), 'reports' => $reports->map(fn ($label, $slug) => ['slug' => $slug, 'label' => $label])->values(), 'allowed' => $allowed && $enabled && $reports->isNotEmpty()];
+        })->filter(fn ($family) => $family['allowed'])->values();
+        $lockedBranch = $this->scopeBranch($request, $shop->id);
+        $branches = $lockedBranch
+            ? DB::table('branches')->where('id', $lockedBranch)->get(['id', 'name'])
+            : DB::table('branches')->where('shop_owner_id', $shop->id)->where('is_active', true)->orderBy('name')->get(['id', 'name']);
+
+        return response()->json(['families' => $families, 'branches' => $branches]);
+    }
+
+    public function show(Request $request, string $report)
+    {
+        [$family, $label] = $this->resolveReport($request, $report);
+        [$from, $to] = $this->dateRange($request);
+        $shop = $this->shop($request);
+        $branchId = $this->scopeBranch($request, $shop->id);
+        $this->authorizeReport($request, $shop->id, $family['permission']);
+        abort_unless($shop->hasModule($family['module'] ?? 'reports'), 403, 'This report is not included in your plan.');
+        if ($request->user()->isStaff() && ! $request->user()->isBranchHead()) {
+            abort_unless(in_array($report, ['sales-summary', 'sales-by-payment', 'sales-by-hour', 'sales-by-weekday', 'sales-by-month', 'discounts', 'voids', 'top-products', 'bottom-products', 'product-performance', 'category-performance', 'brand-performance', 'attendance-summary', 'leave-summary', 'leave-balances'], true), 403, 'This report is limited to managers.');
+        }
+        $this->validateBranchFilter($request, $shop->id, $branchId);
+        $branchId = $branchId ?? ($request->filled('branch_id') ? (int) $request->input('branch_id') : null);
+
+        [$rows, $note] = $this->rows($report, $shop->id, $branchId, $from, $to, $request);
+        return response()->json([
+            'report' => ['slug' => $report, 'label' => $label, 'family' => $family['key']],
+            'filters' => ['from' => $from->toDateString(), 'to' => $to->toDateString(), 'branch_id' => $branchId],
+            'rows' => $rows, 'note' => $note,
+        ]);
+    }
+
+    public function export(Request $request, string $report): StreamedResponse
+    {
+        $response = $this->show($request, $report)->getData(true);
+        $rows = $response['rows'] ?? [];
+        $filename = $report . '-' . ($response['filters']['from'] ?? 'from') . '-to-' . ($response['filters']['to'] ?? 'to') . '.csv';
+        return response()->streamDownload(function () use ($rows, $response): void {
+            $out = fopen('php://output', 'w');
+            fwrite($out, "\xEF\xBB\xBF");
+            if ($response['note'] ?? null) fputcsv($out, ['Note / မှတ်ချက်', $response['note']]);
+            if ($rows) {
+                $headers = array_map(function ($key) {
+                    $english = ucwords(str_replace('_', ' ', $key));
+                    $burmese = ['payment_method' => 'ငွေပေးချေမှုနည်းလမ်း', 'transactions' => 'အရောင်းအဝယ်အရေအတွက်', 'sales' => 'ရောင်းအား', 'branch_name' => 'ဆိုင်ခွဲ', 'date' => 'ရက်စွဲ'][$key] ?? $english;
+                    return $english.' / '.$burmese;
+                }, array_keys((array) $rows[0]));
+                fputcsv($out, $headers);
+                foreach ($rows as $row) {
+                    $values = (array) $row;
+                    foreach ($values as $key => $value) {
+                        if ($key === 'payment_method' && $value) {
+                            $english = ['kbzpay' => 'KBZPay', 'wavepay' => 'WavePay', 'aya_pay' => 'AYA Pay', 'cb_pay' => 'CB Pay', 'uab_pay' => 'uabpay', 'ok_dollar' => 'OK Dollar', 'other_wallet' => 'Other mobile wallet', 'mobile_wallet' => 'Mobile wallet', 'bank_transfer' => 'Bank transfer', 'cash' => 'Cash', 'card' => 'Card'][$value] ?? $value;
+                            $burmese = ['cash' => 'ငွေသား', 'card' => 'ကတ်', 'bank_transfer' => 'ဘဏ်ငွေလွှဲ', 'mobile_wallet' => 'မိုဘိုင်းငွေပေးချေမှု', 'other_wallet' => 'အခြားမိုဘိုင်းငွေပေးချေမှု'][$value] ?? $english;
+                            $values[$key] = $english.' / '.$burmese;
+                        } elseif (preg_match('/(sales|amount|total|subtotal|discount|revenue|profit|cost|balance|expense|paid|due|valuation)/i', (string) $key) && is_numeric($value)) {
+                            $values[$key] = number_format((float) $value, 0, '.', '');
+                        }
+                    }
+                    fputcsv($out, $values);
+                }
+            }
+            fclose($out);
+        }, $filename, ['Content-Type' => 'text/csv; charset=UTF-8']);
+    }
+
+    private function resolveReport(Request $request, string $slug): array
+    {
+        foreach (self::CATALOG as $key => $family) {
+            if (isset($family['reports'][$slug])) return [['key' => $key, ...$family], $family['reports'][$slug]];
+        }
+        abort(404, 'Report not found.');
+    }
+
+    private function authorizeReport(Request $request, int $shopId, string $permission): void
+    {
+        $user = $request->user();
+        if ($user->isShopOwner() || $user->isSuperAdmin()) return;
+        app(\Spatie\Permission\PermissionRegistrar::class)->setPermissionsTeamId($shopId);
+        $user->unsetRelation('roles')->unsetRelation('permissions');
+        abort_unless($user->can($permission), 403, 'You do not have permission to view this report.');
+    }
+
+    private function scopeBranch(Request $request, int $shopId): ?int
+    {
+        $user = $request->user();
+        if ($user->isShopOwner() || $user->isSuperAdmin()) return null;
+        $staff = $user->staff;
+        abort_unless($staff && (int) $staff->shop_owner_id === $shopId && $staff->status === 'active', 403, 'Active staff profile required.');
+        $branchId = (int) $staff->branch_id;
+        abort_if(! $branchId || ! DB::table('branches')->where('id', $branchId)->where('shop_owner_id', $shopId)->where('is_active', true)->exists(), 403, 'Your assigned branch is unavailable.');
+        return $branchId;
+    }
+
+    private function validateBranchFilter(Request $request, int $shopId, ?int $lockedBranch): void
+    {
+        if (! $request->filled('branch_id')) return;
+        $requested = (int) $request->input('branch_id');
+        abort_if($requested < 1, 422, 'Branch ID must be positive.');
+        abort_unless(DB::table('branches')->where('id', $requested)->where('shop_owner_id', $shopId)->exists(), 404, 'Branch not found.');
+        abort_if($lockedBranch && $requested !== $lockedBranch, 403, 'You can only view your assigned branch.');
+    }
+
+    private function dateRange(Request $request): array
+    {
+        $data = $request->validate(['from' => ['nullable', 'date'], 'to' => ['nullable', 'date']]);
+        $to = Carbon::parse($data['to'] ?? now()->toDateString())->endOfDay();
+        $from = Carbon::parse($data['from'] ?? $to->copy()->startOfMonth()->toDateString())->startOfDay();
+        abort_if($to->lt($from), 422, 'The end date must be on or after the start date.');
+        abort_if($from->diffInDays($to) > 366, 422, 'Choose a date range of 366 days or less.');
+        return [$from, $to];
+    }
+
+    private function rows(string $report, int $shop, ?int $branch, Carbon $from, Carbon $to, Request $request): array
+    {
+        $requiredTables = match ($report) {
+            'sales-by-payment' => ['sales', 'sale_payments'],
+            'top-products', 'bottom-products', 'product-performance', 'category-performance', 'brand-performance', 'discounts' => ['sales', 'sale_items', 'products'],
+            'sales-summary', 'sales-by-branch', 'sales-by-cashier', 'sales-by-hour', 'sales-by-weekday', 'sales-by-month', 'voids' => ['sales'],
+            'profit-loss' => ['sales', 'sale_items', 'products', 'expenses'],
+            'returns' => ['product_returns'], 'refunds' => ['refunds'],
+            'stock-valuation', 'low-stock', 'dead-stock' => ['product_stocks', 'products'],
+            'stock-movements', 'writeoffs' => ['inventory_movements', 'products'],
+            'stocktake-variance' => ['stocktakes', 'stocktake_items'], 'transfers' => ['stock_transfers'],
+            'purchases', 'supplier-balances' => ['purchases', 'suppliers'], 'supplier-returns' => ['supplier_returns', 'suppliers'],
+            'price-changes' => ['product_activity_logs', 'products'],
+            'receivables-aging', 'customer-balances', 'top-customers' => ['customer_ledger_entries', 'customers'],
+            'payments-collected' => ['customer_payments'], 'expenses' => ['expenses', 'expense_categories'],
+            'expense-budgets' => ['expense_budgets', 'expense_budget_transactions'], 'recurring-expenses' => ['recurring_expenses'],
+            'reimbursements' => ['owner_reimbursements'], 'register-variance' => ['cash_register_audit_logs'],
+            'bank-balances' => ['bank_accounts'], 'bank-movements' => ['bank_account_transactions'],
+            'attendance-summary' => ['attendance_shift_assignments', 'attendance_sessions', 'staff', 'users', 'leave_requests'],
+            'leave-summary', 'leave-approvals', 'leave-balances' => ['leave_requests'],
+            'attendance-corrections' => ['attendance_audit_logs'],
+            default => [],
+        };
+        foreach ($requiredTables as $table) {
+            if (! DB::getSchemaBuilder()->hasTable($table)) {
+                return [[], "The {$table} table is not available yet. Apply the pending migration before using this report."];
+            }
+        }
+
+        $staffId = $request->user()->isStaff() ? (int) $request->user()->staff?->id : null;
+        $date = fn (Builder $q, string $col = 'created_at') => $q->whereBetween($col, [$from, $to]);
+        $branchScope = fn (Builder $q, string $col = 'branch_id') => $branch ? $q->where($col, $branch) : $q;
+        $note = null;
+
+        switch ($report) {
+            case 'sales-summary': case 'sales-by-branch': case 'sales-by-cashier': case 'sales-by-payment': case 'sales-by-hour': case 'sales-by-weekday': case 'sales-by-month':
+            case 'discounts': case 'voids': case 'profit-loss':
+                if ($report === 'discounts') {
+                    $items = DB::table('sale_items')->join('sales', 'sales.id', '=', 'sale_items.sale_id')->join('products', 'products.id', '=', 'sale_items.product_id')->where('sales.shop_owner_id', $shop)->where('sales.status', 'completed')->whereBetween('sales.created_at', [$from, $to])->where('sale_items.discount_amount', '>', 0);
+                    $branchScope($items, 'sales.branch_id');
+                    if ($staffId) $items->where('sales.created_by', $request->user()->id);
+                    return [$items->select('sales.id as sale_id', 'sales.created_at', 'sales.branch_id', 'products.name as product', 'sale_items.quantity', 'sale_items.original_unit_price as list_price', 'sale_items.unit_price as sold_price', 'sale_items.discount_amount')->orderByDesc('sales.created_at')->limit(5000)->get()->toArray(), null];
+                }
+                $q = DB::table('sales')->where('sales.shop_owner_id', $shop);
+                $date($q, $report === 'voids' ? 'sales.voided_at' : 'sales.created_at'); $branchScope($q, 'sales.branch_id');
+                if ($staffId) $q->where('sales.created_by', $request->user()->id);
+                if ($report !== 'voids') $q->where('sales.status', 'completed');
+                if ($report === 'voids') $q->where('sales.status', 'voided')->select('sales.id', 'sales.branch_id', 'sales.voided_at', 'sales.voided_by', 'sales.void_reason', 'sales.total_amount');
+                elseif ($report === 'sales-by-branch') $q->leftJoin('branches', 'branches.id', '=', 'sales.branch_id')->selectRaw("COALESCE(branches.name, 'Unassigned') as branch, COUNT(*) as transactions, SUM(CASE WHEN sales.status='completed' THEN sales.total_amount ELSE 0 END) as sales, SUM(sales.total_discount) as discounts")->groupBy('sales.branch_id', 'branches.name');
+                elseif ($report === 'sales-by-cashier') $q->leftJoin('users', 'users.id', '=', 'sales.created_by')->selectRaw("COALESCE(users.name, 'Unknown') as cashier, sales.created_by, COUNT(*) as transactions, SUM(CASE WHEN sales.status='completed' THEN sales.total_amount ELSE 0 END) as sales")->groupBy('sales.created_by', 'users.name');
+                elseif ($report === 'sales-by-payment') {
+                    $payments = DB::table('sale_payments')->join('sales', 'sales.id', '=', 'sale_payments.sale_id')->where('sale_payments.shop_owner_id', $shop)->where('sales.status', 'completed')->whereBetween('sales.created_at', [$from, $to]);
+                    $branchScope($payments, 'sale_payments.branch_id');
+                    if ($staffId) $payments->where('sales.created_by', $request->user()->id);
+                    $payments->leftJoin('bank_accounts as tender_accounts', 'tender_accounts.id', '=', 'sale_payments.bank_account_id');
+                    $tenderLabel = "CASE WHEN sale_payments.method IN ('cash', 'card') THEN sale_payments.method ELSE COALESCE(tender_accounts.bank_name, sale_payments.method) END";
+                    return [$payments->selectRaw("{$tenderLabel} as payment_method, COUNT(DISTINCT sales.id) as transactions, SUM(sale_payments.amount) as sales")
+                        ->groupByRaw($tenderLabel)->orderByDesc('sales')->get()->toArray(), null];
+                }
+                elseif ($report === 'sales-by-hour') $q->selectRaw('HOUR(sales.created_at) as hour, COUNT(*) as transactions, SUM(sales.total_amount) as sales')->where('sales.status', 'completed')->groupByRaw('HOUR(sales.created_at)');
+                elseif ($report === 'sales-by-weekday') $q->selectRaw('DAYNAME(sales.created_at) as weekday, DAYOFWEEK(sales.created_at) as weekday_order, COUNT(*) as transactions, SUM(sales.total_amount) as sales')->where('sales.status', 'completed')->groupByRaw('DAYNAME(sales.created_at), DAYOFWEEK(sales.created_at)');
+                elseif ($report === 'sales-by-month') $q->selectRaw('DATE_FORMAT(sales.created_at, "%Y-%m") as month, COUNT(*) as transactions, SUM(sales.total_amount) as sales')->where('sales.status', 'completed')->groupByRaw('DATE_FORMAT(sales.created_at, "%Y-%m")');
+                elseif ($report === 'profit-loss') {
+                    $sales = (clone $q)->where('sales.status', 'completed')->sum('sales.total_amount');
+                    $cost = DB::table('sale_items')->join('sales', 'sales.id', '=', 'sale_items.sale_id')->where('sales.shop_owner_id', $shop)->where('sales.status', 'completed')->whereBetween('sales.created_at', [$from, $to]);
+                    $branchScope($cost, 'sales.branch_id');
+                    $cogs = $cost->join('products', 'products.id', '=', 'sale_items.product_id')->sum(DB::raw('sale_items.base_quantity * COALESCE(products.cost_price, 0)'));
+                    $expense = DB::table('expenses')->where('shop_owner_id', $shop)->where('status', 'active')->whereBetween('expense_date', [$from->toDateString(), $to->toDateString()]);
+                    $branchScope($expense);
+                    $expenses = $expense->sum('amount');
+                    $note = 'COGS and gross profit are estimates using current product cost prices; historical cost snapshots are not stored and missing costs count as zero.';
+                    return [[['sales' => $sales, 'estimated_cogs' => $cogs, 'estimated_gross_profit' => $sales - $cogs, 'expenses' => $expenses, 'estimated_net_profit' => $sales - $cogs - $expenses]], $note];
+                } else $q->selectRaw('DATE(sales.created_at) as date, COUNT(*) as transactions, SUM(CASE WHEN sales.status="completed" THEN sales.total_amount ELSE 0 END) as sales, SUM(sales.total_discount) as discounts')->groupByRaw('DATE(sales.created_at)');
+                return [$q->orderByDesc(DB::raw('1'))->limit(5000)->get()->toArray(), $note];
+            case 'top-products': case 'bottom-products': case 'product-performance': case 'category-performance': case 'brand-performance':
+                $q = DB::table('sale_items')->join('sales', 'sales.id', '=', 'sale_items.sale_id')->join('products', 'products.id', '=', 'sale_items.product_id')->where('sales.shop_owner_id', $shop)->where('products.shop_owner_id', $shop)->where('sales.status', 'completed')->whereBetween('sales.created_at', [$from, $to]);
+                $branchScope($q, 'sales.branch_id');
+                if ($staffId) $q->where('sales.created_by', $request->user()->id);
+                if ($report === 'category-performance') $q->leftJoin('categories', 'categories.id', '=', 'products.category_id');
+                if ($report === 'brand-performance') $q->leftJoin('brands', 'brands.id', '=', 'products.brand_id');
+                if ($report === 'category-performance') return [$q->selectRaw("COALESCE(categories.name, 'Uncategorized') as category, SUM(sale_items.quantity) as units, SUM(sale_items.quantity * sale_items.unit_price) as revenue")->groupBy('categories.name')->orderByDesc('revenue')->limit(500)->get()->toArray(), null];
+                if ($report === 'brand-performance') return [$q->selectRaw("COALESCE(brands.name, 'Unbranded') as brand, SUM(sale_items.quantity) as units, SUM(sale_items.quantity * sale_items.unit_price) as revenue")->groupBy('brands.name')->orderByDesc('revenue')->limit(500)->get()->toArray(), null];
+                $sort = $report === 'bottom-products' ? 'asc' : 'desc';
+                return [$q->selectRaw('products.id, products.name, SUM(sale_items.quantity) as units, SUM(sale_items.quantity * sale_items.unit_price) as revenue, SUM(sale_items.discount_amount) as discounts')->groupBy('products.id', 'products.name')->orderBy('revenue', $sort)->limit(500)->get()->toArray(), null];
+            case 'returns': case 'refunds':
+                $table = $report === 'returns' ? 'product_returns' : 'refunds';
+                $q = DB::table($table)->where('shop_owner_id', $shop); $branchScope($q); $date($q, 'created_at');
+                return [$q->orderByDesc('created_at')->limit(5000)->get()->toArray(), null];
+            case 'stock-valuation': case 'low-stock': case 'dead-stock':
+                $q = DB::table('product_stocks')->join('products', 'products.id', '=', 'product_stocks.product_id')->leftJoin('branches', 'branches.id', '=', 'product_stocks.branch_id')->where('product_stocks.shop_owner_id', $shop); $branchScope($q, 'product_stocks.branch_id');
+                if ($report === 'low-stock') $q->whereRaw('product_stocks.current_stock <= COALESCE(product_stocks.reorder_level, products.min_stock, 0)');
+                if ($report === 'dead-stock') {
+                    $q->whereNotExists(function ($sub) use ($from, $shop, $branch) {
+                        $sub->selectRaw('1')->from('sale_items')->join('sales', 'sales.id', '=', 'sale_items.sale_id')->whereColumn('sale_items.product_id', 'products.id')->where('sales.shop_owner_id', $shop)->where('sales.status', 'completed')->whereBetween('sales.created_at', [$from, $to]);
+                        if ($branch) $sub->where('sales.branch_id', $branch);
+                    });
+                }
+                return [$q->selectRaw('products.id as product_id, products.name, branches.name as branch, product_stocks.current_stock, COALESCE(product_stocks.reorder_level, products.min_stock, 0) as reorder_level, products.cost_price, product_stocks.current_stock * COALESCE(products.cost_price, 0) as estimated_value')->orderBy('products.name')->limit(5000)->get()->toArray(), match ($report) {
+                    'dead-stock' => 'Dead stock means no completed sale in the selected date range; stock quantities are current balances.',
+                    'stock-valuation' => 'Valuation uses current product cost prices; missing costs count as zero.',
+                    default => null,
+                }];
+            case 'stock-movements': case 'writeoffs':
+                $q = DB::table('inventory_movements')->leftJoin('products', 'products.id', '=', 'inventory_movements.product_id')->where('products.shop_owner_id', $shop); $branchScope($q, 'inventory_movements.branch_id'); $date($q, 'inventory_movements.created_at');
+                if ($report === 'writeoffs') $q->whereIn('inventory_movements.movement_type', ['damage', 'purchase_return', 'adjustment']);
+                return [$q->select('inventory_movements.*', 'products.name as product_name')->orderByDesc('inventory_movements.created_at')->limit(5000)->get()->toArray(), null];
+            case 'stocktake-variance':
+                $q = DB::table('stocktake_items')->join('stocktakes', 'stocktakes.id', '=', 'stocktake_items.stocktake_id')->where('stocktakes.shop_owner_id', $shop)->where('stocktakes.location_type', 'branch');
+                if ($branch) $q->where('stocktakes.location_id', $branch); $date($q, 'stocktakes.created_at');
+                return [$q->select('stocktakes.id as stocktake_id', 'stocktakes.status', 'stocktakes.location_type', 'stocktakes.location_id', 'stocktake_items.*')->orderByDesc('stocktakes.created_at')->limit(5000)->get()->toArray(), null];
+            case 'transfers':
+                $q = DB::table('stock_transfers')->where('shop_owner_id', $shop); $date($q, 'created_at');
+                if ($branch) $q->where(fn ($sub) => $sub->where(fn ($loc) => $loc->where('source_type', 'branch')->where('source_id', $branch))->orWhere(fn ($loc) => $loc->where('destination_type', 'branch')->where('destination_id', $branch)));
+                return [$q->orderByDesc('created_at')->limit(5000)->get()->toArray(), null];
+            case 'purchases': case 'supplier-balances': case 'supplier-returns':
+                if ($report === 'supplier-balances') return [[], 'Supplier payable balances cannot be calculated: the app has no supplier payment ledger. Purchase totals are available in the Purchases by supplier report.'];
+                $table = $report === 'purchases' ? 'purchases' : 'supplier_returns';
+                $q = DB::table($table)->where($table . '.shop_owner_id', $shop); $date($q, $table . '.created_at');
+                if ($branch && DB::getSchemaBuilder()->hasColumn($table, 'branch_id')) $q->where('branch_id', $branch);
+                if ($report === 'purchases' && $branch) $q->where('location_type', 'branch')->where('location_id', $branch);
+                if ($report === 'purchases') $q->leftJoin('suppliers', 'suppliers.id', '=', 'purchases.supplier_id')->select('purchases.*', 'suppliers.name as supplier_name');
+                if ($report === 'supplier-returns') $q->leftJoin('suppliers', 'suppliers.id', '=', 'supplier_returns.supplier_id')->select('supplier_returns.*', 'suppliers.name as supplier_name');
+                return [$q->orderByDesc($table . '.created_at')->limit(5000)->get()->toArray(), null];
+            case 'price-changes':
+                $q = DB::table('product_activity_logs')->join('products', 'products.id', '=', 'product_activity_logs.product_id')->where('products.shop_owner_id', $shop)->whereBetween('product_activity_logs.created_at', [$from, $to])->where(function ($sub) { $sub->where('product_activity_logs.action', 'like', '%price%')->orWhere('product_activity_logs.description', 'like', '%price%'); });
+                if ($branch) $q->whereExists(fn ($sub) => $sub->selectRaw('1')->from('product_stocks')->whereColumn('product_stocks.product_id', 'products.id')->where('product_stocks.branch_id', $branch)->where('product_stocks.shop_owner_id', $shop));
+                return [$q->orderByDesc('product_activity_logs.created_at')->limit(5000)->get()->toArray(), 'Only price changes recorded by product activity logging are included.'];
+            case 'receivables-aging': case 'customer-balances': case 'top-customers':
+                $q = DB::table('customer_ledger_entries')->join('customers', 'customers.id', '=', 'customer_ledger_entries.customer_id')->where('customer_ledger_entries.shop_owner_id', $shop); $branchScope($q, 'customer_ledger_entries.branch_id');
+                $q->selectRaw('customers.id as customer_id, customers.name, SUM(customer_ledger_entries.amount) as balance')->groupBy('customers.id', 'customers.name')->havingRaw('SUM(customer_ledger_entries.amount) > 0');
+                if ($report === 'receivables-aging') return [[], 'The ledger does not store due dates per receivable, so age buckets cannot be calculated reliably. Customer balances are available here.'];
+                return [$q->orderByDesc('balance')->limit(5000)->get()->toArray(), null];
+            case 'payments-collected':
+                $q = DB::table('customer_payments')->where('shop_owner_id', $shop); $branchScope($q); $date($q); if ($staffId) $q->where('created_by', $request->user()->id);
+                return [$q->orderByDesc('created_at')->limit(5000)->get()->toArray(), null];
+            case 'expenses': case 'expense-budgets': case 'recurring-expenses': case 'reimbursements':
+                $table = ['expenses' => 'expenses', 'expense-budgets' => 'expense_budgets', 'recurring-expenses' => 'recurring_expenses', 'reimbursements' => 'owner_reimbursements'][$report];
+                $dateColumn = match ($report) { 'expenses' => 'expense_date', 'expense-budgets' => 'allocated_date', 'recurring-expenses' => 'next_due_date', 'reimbursements' => 'expense_date' };
+                $q = DB::table($table)->where($table . '.shop_owner_id', $shop); $date($q, $table . '.' . $dateColumn);
+                if ($branch && DB::getSchemaBuilder()->hasColumn($table, 'branch_id')) $q->where($table . '.branch_id', $branch);
+                if ($report === 'reimbursements' && $branch) $q->join('expenses as reimbursement_expenses', 'reimbursement_expenses.id', '=', 'owner_reimbursements.expense_id')->where('reimbursement_expenses.branch_id', $branch);
+                if ($report === 'expenses') {
+                    $q->join('expense_categories', 'expense_categories.id', '=', 'expenses.expense_category_id')
+                        ->selectRaw('expense_categories.name as category, COUNT(expenses.id) as expense_count, SUM(expenses.amount) as total')
+                        ->groupBy('expense_categories.id', 'expense_categories.name');
+                }
+                elseif ($report === 'expense-budgets') {
+                    $q->leftJoin('expense_budget_transactions as budget_spend', function ($join) use ($from, $to) { $join->on('budget_spend.expense_budget_id', '=', 'expense_budgets.id')->where('budget_spend.type', '=', 'expense')->whereBetween('budget_spend.created_at', [$from, $to]); });
+                    $q->selectRaw('expense_budgets.*, COALESCE(SUM(budget_spend.amount), 0) as spent_in_range')->groupBy('expense_budgets.id');
+                } elseif ($report === 'recurring-expenses') $q->where('recurring_expenses.is_active', true);
+                return [$q->orderByDesc($report === 'expenses' ? 'total' : $table . '.' . $dateColumn)->limit(5000)->get()->toArray(), null];
+            case 'register-variance':
+                $q = DB::table('cash_register_audit_logs')->where('shop_owner_id', $shop); $branchScope($q); $date($q);
+                return [$q->orderByDesc('created_at')->limit(5000)->get()->toArray(), null];
+            case 'bank-balances':
+                $q = DB::table('bank_accounts')->where('shop_owner_id', $shop); $branchScope($q); return [$q->get()->toArray(), null];
+            case 'bank-movements':
+                $q = DB::table('bank_account_transactions')->where('shop_owner_id', $shop); $branchScope($q); $date($q);
+                return [$q->orderByDesc('created_at')->limit(5000)->get()->toArray(), null];
+            case 'attendance-summary':
+                $q = DB::table('attendance_shift_assignments as shifts')->leftJoin('attendance_sessions as sessions', function ($join) use ($shop) {
+                    $join->on('sessions.staff_id', '=', 'shifts.staff_id')->on('sessions.business_date', '=', 'shifts.shift_date')->where('sessions.shop_owner_id', '=', $shop);
+                })->join('staff', 'staff.id', '=', 'shifts.staff_id')->join('users', 'users.id', '=', 'staff.user_id')
+                    ->where('shifts.shop_owner_id', $shop)->whereBetween('shifts.shift_date', [$from->toDateString(), $to->toDateString()]);
+                $branchScope($q, 'shifts.branch_id'); if ($staffId) $q->where('shifts.staff_id', $staffId);
+                $assignments = $q->whereDate('shifts.shift_date', '<=', now(config('attendance.timezone', 'Asia/Yangon'))->toDateString())->select('shifts.staff_id', 'users.name as staff_name', 'shifts.branch_id', 'shifts.shift_date', 'shifts.start_at', 'shifts.end_at', 'shifts.grace_minutes', 'sessions.check_in_at', 'sessions.check_out_at')->orderByDesc('shifts.shift_date')->limit(5000)->get();
+                $leaveByStaff = DB::table('leave_requests')->where('shop_owner_id', $shop)->whereIn('staff_id', $assignments->pluck('staff_id')->unique())->where('status', 'approved')->whereDate('start_date', '<=', $to->toDateString())->whereDate('end_date', '>=', $from->toDateString())->get(['staff_id', 'start_date', 'end_date'])->groupBy('staff_id');
+                $rows = $assignments->map(function ($shift) use ($leaveByStaff) {
+                    $onLeave = ($leaveByStaff[$shift->staff_id] ?? collect())->contains(fn ($leave) => $leave->start_date <= $shift->shift_date && $leave->end_date >= $shift->shift_date);
+                    $late = $shift->check_in_at && Carbon::parse($shift->check_in_at)->gt(Carbon::parse($shift->start_at)->addMinutes((int) $shift->grace_minutes));
+                    $worked = $shift->check_in_at && $shift->check_out_at ? Carbon::parse($shift->check_in_at)->diffInMinutes(Carbon::parse($shift->check_out_at)) : null;
+                    $overtime = $shift->check_out_at ? max(0, Carbon::parse($shift->end_at)->diffInMinutes(Carbon::parse($shift->check_out_at), false)) : 0;
+                    $notStarted = now(config('attendance.timezone', 'Asia/Yangon'))->lt(Carbon::parse($shift->start_at));
+                    $state = $onLeave ? 'on_leave' : (! $shift->check_in_at ? ($notStarted ? 'scheduled' : 'absent') : ($late ? 'late' : 'present'));
+                    return ['staff_id' => $shift->staff_id, 'staff_name' => $shift->staff_name, 'branch_id' => $shift->branch_id, 'shift_date' => $shift->shift_date, 'scheduled_start' => $shift->start_at, 'scheduled_end' => $shift->end_at, 'check_in_at' => $shift->check_in_at, 'check_out_at' => $shift->check_out_at, 'status' => $state, 'late_minutes' => $late ? Carbon::parse($shift->start_at)->addMinutes((int) $shift->grace_minutes)->diffInMinutes(Carbon::parse($shift->check_in_at)) : 0, 'worked_minutes' => $worked, 'overtime_minutes' => $overtime];
+                })->values()->all();
+                return [$rows, 'Attendance status is measured against assigned shifts; unscheduled sessions are not included.'];
+            case 'leave-summary': case 'leave-approvals':
+                $q = DB::table('leave_requests')->where('shop_owner_id', $shop)->whereBetween('start_date', [$from->toDateString(), $to->toDateString()]); $branchScope($q); if ($staffId) $q->where('staff_id', $staffId);
+                if ($report === 'leave-approvals') $q->where('status', 'pending');
+                return [$q->orderByDesc('start_date')->limit(5000)->get()->toArray(), null];
+            case 'leave-balances':
+                $q = DB::table('leave_requests')->leftJoin('leave_types', 'leave_types.id', '=', 'leave_requests.leave_type_id')->join('staff', 'staff.id', '=', 'leave_requests.staff_id')->join('users', 'users.id', '=', 'staff.user_id')
+                    ->where('leave_requests.shop_owner_id', $shop)->whereYear('leave_requests.start_date', $from->year);
+                $branchScope($q, 'leave_requests.branch_id'); if ($staffId) $q->where('leave_requests.staff_id', $staffId);
+                return [$q->selectRaw("leave_requests.staff_id, users.name as staff_name, leave_requests.type_name, leave_requests.is_paid, leave_types.annual_allowance as allowance, SUM(CASE WHEN leave_requests.status='approved' THEN leave_requests.days ELSE 0 END) as used, SUM(CASE WHEN leave_requests.status='pending' THEN leave_requests.days ELSE 0 END) as pending")
+                    ->groupBy('leave_requests.staff_id', 'users.name', 'leave_requests.type_name', 'leave_requests.is_paid', 'leave_types.annual_allowance')->orderBy('users.name')->limit(5000)->get()->map(function ($row) {
+                        $row->remaining = $row->allowance === null ? null : max(0, (float) $row->allowance - (float) $row->used - (float) $row->pending);
+                        return $row;
+                    })->toArray(), 'Balances are calculated for the year containing the selected start date.' ];
+            case 'attendance-corrections':
+                $q = DB::table('attendance_audit_logs')->where('shop_owner_id', $shop)->where('action', 'like', '%correct%')->whereBetween('created_at', [$from, $to]); $branchScope($q); if ($staffId) $q->where('staff_id', $staffId);
+                return [$q->orderByDesc('created_at')->limit(5000)->get()->toArray(), null];
+        }
+
+        return [[], null];
+    }
+}

@@ -1,0 +1,2467 @@
+POS FRONTEND — WEB + MOBILE
+Generated 2026-12-14
+
+
+============================================================
+WEB — shopPilot (React)
+FILE: shopPilot/src/shopAdmin/pages/PosPage.jsx
+============================================================
+import { useState, useCallback, useMemo, useEffect, useRef } from "react";
+import { useNavigate, useParams } from "react-router-dom";
+import {
+  Search, Minus, Plus, ScanLine, X, Wifi, WifiOff, CheckCircle2, AlertTriangle,
+  Clock3, RotateCcw, Trash2, ShoppingCart, ChevronDown,
+} from "lucide-react";
+import apiService from "../../services/api";
+import { useAuth } from "../../contexts/AuthContext";
+import { usePermissions } from "../../hooks/usePermissions";
+import BarcodeScannerModal from "../components/BarcodeScannerModal";
+import BranchStockSelector from "../components/BranchStockSelector";
+import useInventoryBranch from "../hooks/useInventoryBranch";
+import { offlineSaleQueue } from "../../features/sales/offlineSaleQueue";
+import OfflineCatalogSync from "../../features/sales/OfflineCatalogSync";
+import { getOfflineCatalog } from "../../features/sales/offlineModuleData";
+import { formatMMK, tenderLabel } from "../../utils/currency";
+import { useDialog } from "../../contexts/DialogContext";
+
+function money(n) {
+  return formatMMK(n);
+}
+
+const cartKey = (product, unit, variant) => `${product.id}-${unit.id}-${variant?.id ?? 0}`;
+const unitLabel = (unit) => unit?.unit?.name ?? unit?.unit?.symbol ?? "Unit";
+const cents = (n) => Math.round((Number(n) || 0) * 100);
+const fmtQty = (n) => Number(n).toLocaleString("en-US", { maximumFractionDigits: 4 });
+
+const DEFAULT_FLOW = {
+  id: null, name: "Standard",
+  rules: { customer_mode: "optional", allow_discount: true, max_discount_percent: null,
+    allowed_payment_methods: ["cash", "card", "mobile_wallet", "bank_transfer"], allow_partial: false, allow_credit: false, allow_alternate_units: false },
+};
+const methodOf = (o) => (o.account ? (o.account.account_type === "mobile_wallet" ? "mobile_wallet" : "bank_transfer") : o.value);
+const listOf = (r) => (Array.isArray(r) ? r : r?.data ?? r?.customers?.data ?? []);
+
+// Round-up cash amounts a customer is likely to hand over (e.g. 12,500 -> 13,000 / 15,000 / 20,000).
+function cashSuggestions(total) {
+  if (total <= 0) return [];
+  const out = new Set();
+  [1000, 5000, 10000, 50000].forEach((step) => {
+    const v = Math.ceil(total / step) * step;
+    if (v > total) out.add(v);
+  });
+  return [...out].slice(0, 3);
+}
+
+function estimateOfflinePrice(product, unit, variant, quantity, requestedPrice, mayNegotiate) {
+  const mode = product.pricing_mode ?? "fixed";
+  const wholesale = (product.price_rules ?? product.priceRules ?? [])
+    .filter((rule) => String(rule.unit_id) === String(unit.id) && Number(rule.min_quantity) <= Number(quantity))
+    .sort((a, b) => Number(b.min_quantity) - Number(a.min_quantity))[0];
+  const listed = variant?.selling_price ?? unit.selling_price ?? product.bundle?.bundle_price;
+  const selected = mode === "negotiable" ? requestedPrice
+    : mode === "price_range" ? (requestedPrice ?? listed)
+    : mode === "wholesale" ? (wholesale?.price ?? (unit.is_base ? listed : null))
+    : listed;
+  if (mode === "negotiable" && (!mayNegotiate || requestedPrice == null)) return null;
+  const cost = Number(variant?.purchase_price ?? unit.purchase_price ?? product.cost_price ?? 0);
+  const marginType = product.min_margin_type ?? (product.min_margin_percent != null ? "percentage" : null);
+  const marginValue = product.min_margin_value ?? product.min_margin_percent;
+  const marginFloor = marginValue == null ? 0 : marginType === "amount"
+    ? cost + Number(marginValue)
+    : cost * (1 + Number(marginValue) / 100);
+  const floor = Math.max(Number(product.min_price ?? 0), marginFloor);
+  return selected != null && Number(selected) >= floor ? { price: selected, offline_estimate: true } : null;
+}
+
+function reservedStockBase(pendingSales, branchId, productId, variantId, product) {
+  return pendingSales.filter((sale) => sale.status === "pending" && String(sale.branchId) === String(branchId))
+    .flatMap((sale) => sale.payload.items)
+    .filter((item) => String(item.product_id) === String(productId)
+      && String(item.variant_id ?? "") === String(variantId ?? ""))
+    .reduce((sum, item) => {
+      const unit = (product.units ?? []).find((entry) => String(entry.id) === String(item.unit_id));
+      return sum + Number(item.quantity) * Number(unit?.conversion_factor ?? 1);
+    }, 0);
+}
+
+function availableStockBase(product, variant) {
+  if (product.track_stock === false || product.allow_negative_stock) return Infinity;
+  if (product.stock_mode === "from_variants") return Number(variant?.current_stock ?? 0);
+  return Number(product.available_stock ?? product.stock_snapshot?.available_stock ?? 0);
+}
+
+function stockAfterQueuedSales(product, variant, pendingSales, branchId) {
+  const balance = availableStockBase(product, variant);
+  return Number.isFinite(balance)
+    ? Math.max(0, balance - reservedStockBase(pendingSales, branchId, product.id, variant?.id, product))
+    : Infinity;
+}
+
+function explainStockConflict(message, sale) {
+  if (!/not enough stock/i.test(message)) return message;
+  const snapshots = sale.stockSnapshot ?? [];
+  const detail = snapshots.map((item) => `${item.name}: ${item.available} ${item.unit} when this sale was prepared`).join("; ");
+  return `${message}${detail ? ` Device snapshot: ${detail} (${sale.stockSnapshotAt ? new Date(sale.stockSnapshotAt).toLocaleString() : "time not recorded"}).` : ""} The server's current stock is authoritative. Refresh the catalog and check the branch stock before retrying.`;
+}
+
+async function estimateFromSavedCatalog(owner, branchId, line, quantity, requestedPrice, mayNegotiate) {
+  const snapshot = await getOfflineCatalog(owner, branchId);
+  const saved = snapshot?.products?.find((product) => String(product.id) === String(line.product.id));
+  if (!saved) return null;
+  const product = { ...line.product, ...saved };
+  const unit = (product.units ?? []).find((item) => String(item.id) === String(line.unit.id)) ?? product.base_unit ?? line.unit;
+  const variant = line.variant
+    ? (product.variants ?? []).find((item) => String(item.id) === String(line.variant.id)) ?? line.variant
+    : null;
+  return estimateOfflinePrice(product, unit, variant, quantity, requestedPrice, mayNegotiate);
+}
+
+export default function PosPage() {
+  const { token, user } = useAuth();
+  const { confirm } = useDialog();
+  const navigate = useNavigate();
+  const { accountCode } = useParams();
+  const { isBranchHead, can } = usePermissions();
+  const inventoryBranch = useInventoryBranch();
+  const { branchId } = inventoryBranch;
+  const previousBranchId = useRef(branchId);
+
+  const [query, setQuery] = useState("");
+  const [results, setResults] = useState([]);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [searching, setSearching] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [cart, setCart] = useState([]); // [{ product, variant, unit, quantity, unitPrice }]
+  const [discount, setDiscount] = useState(0);
+  const [payments, setPayments] = useState([{ method: "cash", amount: "" }]);
+  const [bankAccounts, setBankAccounts] = useState([]);
+  const [profiles, setProfiles] = useState([]);
+  const [profileId, setProfileId] = useState(null);
+  const [customers, setCustomers] = useState([]);
+  const [customer, setCustomer] = useState(null);
+  const [payLater, setPayLater] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [online, setOnline] = useState(() => navigator.onLine);
+  const [apiUnavailable, setApiUnavailable] = useState(false);
+  const [pendingSales, setPendingSales] = useState([]);
+  const [syncingSales, setSyncingSales] = useState(false);
+  const [recoveryMessage, setRecoveryMessage] = useState("");
+  const [catalogSavedAt, setCatalogSavedAt] = useState(null);
+  const [catalogProductCount, setCatalogProductCount] = useState(0);
+  const [error, setError] = useState(null);
+  const [showScanner, setShowScanner] = useState(false);
+  const [picking, setPicking] = useState(null); // { product, variants }
+  const [unitPicking, setUnitPicking] = useState(null); // { product, variant }
+  const [sheetOpen, setSheetOpen] = useState(false); // mobile checkout sheet
+  const searchTimer = useRef(null);
+  const searchRef = useRef(null);
+  const searchBoxRef = useRef(null);
+  const syncing = useRef(false);
+  const queueOwner = `${accountCode || "shop"}:${user?.id || "unknown"}`;
+
+  useEffect(() => {
+    if (!branchId) return;
+    getOfflineCatalog(queueOwner, branchId).then((snapshot) => {
+      setCatalogSavedAt(snapshot?.savedAt ?? null);
+      setCatalogProductCount(snapshot?.products?.length ?? 0);
+    }).catch(() => {});
+  }, [queueOwner, branchId]);
+
+  const refreshPendingSales = useCallback(async () => {
+    const all = await offlineSaleQueue.list();
+    setPendingSales(all.filter((sale) => sale.owner === queueOwner).sort((a, b) => a.createdAt.localeCompare(b.createdAt)));
+  }, [queueOwner]);
+
+  const syncPendingSales = useCallback(async () => {
+    if (!navigator.onLine || !token || syncing.current) return;
+    syncing.current = true;
+    setSyncingSales(true);
+    try {
+      const all = await offlineSaleQueue.list();
+      const queued = all.filter((sale) => sale.owner === queueOwner && sale.status === "pending");
+      for (const sale of queued) {
+        try {
+          const result = await apiService.completeSale(token, sale.payload);
+          setApiUnavailable(false);
+          await offlineSaleQueue.remove(sale.id);
+          setRecoveryMessage(`Recovered queued sale${result?.receipt?.number ? ` ${result.receipt.number}` : ` #${result?.id ?? ""}`}.`);
+        } catch (syncError) {
+          if (syncError.status && syncError.status >= 400 && syncError.status < 500) {
+            sale.status = "needs_attention";
+            sale.error = explainStockConflict(syncError.message, sale);
+            await offlineSaleQueue.put(sale);
+          } else if (syncError.status >= 500) {
+            setApiUnavailable(false);
+            setRecoveryMessage(`The sales server responded with error ${syncError.status}. Saved sales remain on this device; check the server logs and retry.`);
+            break;
+          } else {
+            setApiUnavailable(true);
+            setRecoveryMessage("The POS service is still unavailable. Saved sales remain on this device.");
+            break;
+          }
+        }
+      }
+      await refreshPendingSales();
+    } catch {
+      setRecoveryMessage("Could not read the saved sale queue on this device.");
+    } finally {
+      syncing.current = false;
+      setSyncingSales(false);
+    }
+  }, [queueOwner, refreshPendingSales, token]);
+
+  useEffect(() => {
+    const updateNetwork = () => setOnline(navigator.onLine);
+    window.addEventListener("online", updateNetwork);
+    window.addEventListener("offline", updateNetwork);
+    refreshPendingSales().then(() => syncPendingSales());
+    return () => {
+      window.removeEventListener("online", updateNetwork);
+      window.removeEventListener("offline", updateNetwork);
+    };
+  }, [refreshPendingSales, syncPendingSales]);
+
+  useEffect(() => {
+    if (online) syncPendingSales();
+  }, [online, syncPendingSales]);
+
+  useEffect(() => {
+    if (previousBranchId.current !== branchId && previousBranchId.current !== null) {
+      clearTimeout(searchTimer.current);
+      setCart([]);
+      setPayments([{ method: "cash", amount: "" }]);
+      setQuery("");
+      setResults([]);
+      setError("Cart cleared because the stock branch changed.");
+    }
+    previousBranchId.current = branchId;
+  }, [branchId]);
+
+  // Press "/" anywhere to jump to the search box; click outside closes the result list.
+  useEffect(() => {
+    const onKey = (e) => {
+      const tag = e.target?.tagName;
+      if (e.key === "/" && tag !== "INPUT" && tag !== "SELECT" && tag !== "TEXTAREA") {
+        e.preventDefault();
+        searchRef.current?.focus();
+      }
+    };
+    const onDown = (e) => {
+      if (searchBoxRef.current && !searchBoxRef.current.contains(e.target)) setSearchOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    document.addEventListener("mousedown", onDown);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      document.removeEventListener("mousedown", onDown);
+    };
+  }, []);
+
+  useEffect(() => {
+    const cacheKey = `pos:${queueOwner}:bank-accounts`;
+    apiService.getBankAccounts(token).then(async (r) => {
+      const accounts = Array.isArray(r) ? r : r?.data ?? [];
+      setBankAccounts(accounts);
+      await offlineSaleQueue.putCache({ id: cacheKey, value: accounts });
+    }).catch(async () => {
+      const cached = await offlineSaleQueue.getCache(cacheKey).catch(() => null);
+      if (cached) setBankAccounts(cached.value);
+    });
+  }, [token, queueOwner]);
+
+  useEffect(() => {
+    if (!branchId) return;
+    const cacheKey = `pos:${queueOwner}:workflows:${branchId}`;
+    apiService.getPosWorkflows(token, branchId).then((r) => {
+      const list = listOf(r);
+      setProfiles(list);
+      setProfileId((cur) => (list.some((p) => p.id === cur) ? cur : (list.find((p) => p.is_default) ?? list[0])?.id ?? null));
+      offlineSaleQueue.putCache({ id: cacheKey, value: list }).catch(() => {});
+    }).catch(async () => {
+      const cached = await offlineSaleQueue.getCache(cacheKey).catch(() => null);
+      if (!cached) return;
+      setProfiles(cached.value);
+      setProfileId((cur) => (cached.value.some((p) => p.id === cur) ? cur : (cached.value.find((p) => p.is_default) ?? cached.value[0])?.id ?? null));
+    });
+  }, [token, branchId, queueOwner]);
+
+  const workflow = useMemo(() => profiles.find((p) => p.id === profileId) ?? profiles[0] ?? DEFAULT_FLOW, [profiles, profileId]);
+  const rules = workflow.rules;
+
+  useEffect(() => {
+    if (rules.customer_mode === "hidden") return;
+    const cacheKey = `pos:${queueOwner}:customers`;
+    apiService.getCustomers(token, { per_page: 200, status: "active" }).then((r) => {
+      const list = listOf(r);
+      setCustomers(list);
+      offlineSaleQueue.putCache({ id: cacheKey, value: list }).catch(() => {});
+    }).catch(async () => {
+      const cached = await offlineSaleQueue.getCache(cacheKey).catch(() => null);
+      if (cached) setCustomers(cached.value);
+    });
+  }, [token, rules.customer_mode, queueOwner]);
+
+  // Cash, each account usable at this branch, then Card. Generic bank/wallet only if no accounts exist.
+  const payOptions = useMemo(() => {
+    const accounts = bankAccounts.filter((a) => a.is_active && (!a.branch_id || !branchId || String(a.branch_id) === String(branchId)));
+    return [
+      { value: "cash", label: "Cash" },
+      ...accounts.map((a) => ({ value: `a:${a.id}`, label: `${a.bank_name} · ${a.number_masked}`, account: a })),
+      ...(accounts.length ? [] : [{ value: "bank_transfer", label: tenderLabel("bank_transfer") }, { value: "mobile_wallet", label: tenderLabel("mobile_wallet") }]),
+      { value: "card", label: "Card" },
+    ].filter((o) => rules.allowed_payment_methods.includes(methodOf(o)));
+  }, [bankAccounts, branchId, rules.allowed_payment_methods]);
+
+  const optionKey = payOptions.map((o) => o.value).join("|");
+  useEffect(() => {
+    setPayLater(false);
+    setPayments([{ method: payOptions[0]?.value ?? "cash", amount: "" }]);
+    if (!rules.allow_discount) setDiscount(0);
+    if (rules.customer_mode === "hidden") setCustomer(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [workflow, optionKey]);
+
+  const resetSale = useCallback(() => {
+    setCart([]);
+    setDiscount(0);
+    setCustomer(null);
+    setPayLater(false);
+    setPayments([{ method: "cash", amount: "" }]);
+    setSheetOpen(false);
+  }, []);
+
+  // ── cart helpers ─────────────────────────────────────────────────────────
+  const quoteLine = useCallback(async (line, lineQuantity, requestedPrice, pricingQuantity = lineQuantity) => {
+    if (line.product.pricing_mode === "negotiable" && !requestedPrice) return;
+    const applyToLine = (patch) => {
+      const key = cartKey(line.product, line.unit, line.variant);
+      setCart((current) => current.map((item) => (
+        cartKey(item.product, item.unit, item.variant) === key
+          && item.quantity === lineQuantity
+          && item.requestedPrice === requestedPrice
+          ? { ...item, ...patch } : item
+      )));
+    };
+    try {
+      const quoteKey = `pos:${queueOwner}:quote:${branchId}:${line.product.id}:${line.unit.id}:${line.variant?.id ?? 0}:${pricingQuantity}:${requestedPrice ?? ""}`;
+      const quoteRequest = {
+        product_id: line.product.id,
+        unit_id: line.unit.id,
+        variant_id: line.variant?.id ?? null,
+        quantity: pricingQuantity,
+        requested_price: requestedPrice || null,
+        branch_id: branchId,
+      };
+      let quote;
+      if (!navigator.onLine) {
+        quote = (await offlineSaleQueue.getCache(quoteKey))?.value;
+        if (!quote) quote = await estimateFromSavedCatalog(queueOwner, branchId, line, pricingQuantity, requestedPrice, can("negotiate-price"));
+        if (!quote) throw new Error("No saved price is available. Reconnect to quote this item.");
+      } else {
+        quote = await apiService.quotePrice(token, quoteRequest);
+        setApiUnavailable(false);
+        await offlineSaleQueue.putCache({ id: quoteKey, value: quote });
+      }
+      applyToLine({ unitPrice: Number(quote.price), quote, quoteError: null });
+      setError(null);
+    } catch (e) {
+      if (!e.status && navigator.onLine) {
+        try {
+          const fallback = await estimateFromSavedCatalog(queueOwner, branchId, line, pricingQuantity, requestedPrice, can("negotiate-price"));
+          if (fallback) {
+            setApiUnavailable(true);
+            applyToLine({ unitPrice: Number(fallback.price), quote: fallback, quoteError: null });
+            setError("Pricing service is unreachable. Using the saved price estimate; the server must confirm the sale when reconnected.");
+            return;
+          }
+        } catch { /* report the original API failure below */ }
+      }
+      if (!e.status && navigator.onLine) setApiUnavailable(true);
+      applyToLine({ quoteError: e.message });
+      setError(e.message);
+    }
+  }, [token, branchId, queueOwner, can]);
+
+  const addToCart = useCallback((product, variant = null, selectedUnit = null) => {
+    const unit = selectedUnit ?? product.base_unit ?? product.units?.find((u) => u.is_base);
+    if (!unit) { setError(`"${product.name}" has no base unit set up.`); return; }
+
+    const key = cartKey(product, unit, variant);
+    const existing = cart.find((line) => cartKey(line.product, line.unit, line.variant) === key);
+    const quantity = existing ? existing.quantity + 1 : 1;
+    const stockLimit = stockAfterQueuedSales(product, variant, pendingSales, branchId);
+    const requestedBase = quantity * Number(unit.conversion_factor ?? 1);
+    if (requestedBase > stockLimit) {
+      setError(`Only ${fmtQty(Math.max(0, stockLimit))} ${unit.unit?.name ?? "unit(s)"} of "${product.name}" remain in branch stock after pending offline sales. Refresh the catalog or reduce the quantity.`);
+      return;
+    }
+    const requestedPrice = existing?.requestedPrice
+      ?? (product.pricing_mode === "price_range" ? String(variant?.selling_price ?? unit.selling_price ?? 0) : null);
+    const line = { product, variant, unit, quantity, requestedPrice, unitPrice: null };
+    setCart((current) => existing
+      ? current.map((item) => cartKey(item.product, item.unit, item.variant) === key ? line : item)
+      : [...current, line]);
+    const pricingQuantity = cart
+      .filter((item) => item.product.id === product.id && item.unit.id === unit.id)
+      .reduce((sum, item) => sum + (cartKey(item.product, item.unit, item.variant) === key ? quantity : item.quantity), existing ? 0 : quantity);
+    quoteLine(line, quantity, requestedPrice || null, pricingQuantity);
+    setQuery("");
+    setResults([]);
+    setPicking(null);
+    setUnitPicking(null);
+    searchRef.current?.focus(); // ready for the next scan
+  }, [cart, quoteLine, pendingSales, branchId]);
+
+  const beginAddToCart = useCallback((product, variant = null) => {
+    const units = (product.units ?? []).filter((unit) => unit.is_sellable !== false && (rules.allow_alternate_units || unit.is_base));
+    if (rules.allow_alternate_units && units.length > 1) {
+      setUnitPicking({ product, variant });
+      return;
+    }
+    addToCart(product, variant);
+  }, [addToCart, rules.allow_alternate_units]);
+
+  // ── product / variant selection ───────────────────────────────────────────
+  const choose = useCallback(async (product, variantId = null) => {
+    setQuery(""); setResults([]); setError(null);
+
+    if (product.stock_mode !== "from_variants") {
+      beginAddToCart(product);
+      return;
+    }
+
+    try {
+      const cacheKey = `pos:${queueOwner}:variants:${branchId}:${product.id}`;
+      let all;
+      if (!navigator.onLine) {
+        all = product.variants?.length ? product.variants : ((await offlineSaleQueue.getCache(cacheKey))?.value ?? []);
+      } else {
+        all = (await apiService.getVariants(token, product.id, branchId)).filter((v) => v.status === "active");
+        setApiUnavailable(false);
+        await offlineSaleQueue.putCache({ id: cacheKey, value: all });
+      }
+      const hit = variantId ? all.find((v) => v.id === variantId) : null;
+      if (hit) { beginAddToCart(product, hit); return; }
+      if (all.length === 0) { setError(`"${product.name}" has no active variants.`); return; }
+      setPicking({ product, variants: all });
+    } catch (e) {
+      if (!e.status && navigator.onLine) {
+        setApiUnavailable(true);
+        try {
+          const snapshot = await getOfflineCatalog(queueOwner, branchId);
+          const saved = snapshot?.products?.find((item) => String(item.id) === String(product.id));
+          const variants = (saved?.variants ?? []).filter((variant) => variant.status === "active");
+          if (variantId) {
+            const hit = variants.find((variant) => String(variant.id) === String(variantId));
+            if (hit) { beginAddToCart({ ...product, ...saved }, hit); setError("Variant lookup is unavailable. Using saved catalog data; confirm the sale online."); return; }
+          } else if (variants.length) {
+            setPicking({ product: { ...product, ...saved }, variants });
+            setError("Variant service is unreachable. Showing saved variants; stock may have changed.");
+            return;
+          }
+        } catch { /* report the original API failure below */ }
+      }
+      setError(!e.status ? "Couldn't reach the product service. Check the API connection and saved offline catalog." : e.message);
+    }
+  }, [beginAddToCart, token, branchId, queueOwner]);
+
+  // ── search ────────────────────────────────────────────────────────────────
+  const searchSaved = useCallback(async (term) => {
+    try {
+      const snapshot = await getOfflineCatalog(queueOwner, branchId);
+      const normalized = term.trim().toLowerCase();
+      const matches = (snapshot?.products ?? []).filter((product) => product.status === "active" && product.is_sellable !== false &&
+        [product.name, product.sku, ...(product.barcodes ?? []).map((barcode) => barcode.barcode)]
+          .filter(Boolean).some((value) => String(value).toLowerCase().includes(normalized))
+      ).slice(0, 8);
+      setResults(matches);
+      setActiveIndex(0);
+      setCatalogSavedAt(snapshot?.savedAt ?? null);
+      if (!snapshot) setError("No saved catalog is available for this branch. Use “Prepare POS for offline” while connected.");
+    } catch {
+      setError("Saved catalog is unavailable on this device.");
+    } finally {
+      setSearching(false);
+    }
+  }, [queueOwner, branchId]);
+
+  function search(term) {
+    setQuery(term);
+    setSearchOpen(true);
+    clearTimeout(searchTimer.current);
+    if (!term) { setResults([]); setSearching(false); return; }
+    if (!branchId) {
+      setResults([]);
+      setError("Select a stock branch before searching products.");
+      return;
+    }
+    setSearching(true);
+    if (!navigator.onLine) { searchSaved(term); return; }
+    searchTimer.current = setTimeout(async () => {
+      try {
+        const data = await apiService.getProducts(token, { search: term, per_page: 8, branch_id: branchId, raw_only: true, include_units: 1 });
+        setApiUnavailable(false);
+        const products = data.products?.data ?? data.data ?? [];
+        setResults(products);
+        setActiveIndex(0);
+        setSearching(false);
+        await offlineSaleQueue.putCache({ id: `pos:${queueOwner}:catalog:${branchId}:${term.trim().toLowerCase()}`, value: products });
+      } catch (e) {
+        if (!e.status) {
+          setApiUnavailable(true);
+          searchSaved(term);
+        } else {
+          setSearching(false);
+          setError(e.message);
+        }
+      }
+    }, 250);
+  }
+
+  // ── barcode scanner ───────────────────────────────────────────────────────
+  const handleBarcodeScan = useCallback(
+    async (barcode) => {
+      setError(null);
+      try {
+        if (!branchId) { setError("Select a stock branch before scanning a product."); return; }
+        const data = await apiService.lookupBarcode(token, barcode, branchId);
+        if (data.found && data.product) {
+          choose(data.product, data.variant_id ?? null);
+        } else {
+          setError(`Product not found for barcode: ${barcode}`);
+        }
+      } catch (err) {
+        if (!err.status) {
+          try {
+            const snapshot = await getOfflineCatalog(queueOwner, branchId);
+            const products = snapshot?.products ?? [];
+            const product = products.find((item) => item.barcodes?.some((entry) => entry.barcode === barcode)
+              || item.variants?.some((variant) => variant.barcodes?.some((entry) => entry.barcode === barcode)));
+            const variant = product?.variants?.find((item) => item.barcodes?.some((entry) => entry.barcode === barcode));
+            if (product) choose(product, variant?.id ?? null);
+            else setError(`No saved product matches barcode ${barcode}. Reconnect to look it up.`);
+          } catch {
+            setError("Saved catalog is unavailable on this device.");
+          }
+        } else setError("Failed to look up barcode: " + err.message);
+      }
+    },
+    [token, branchId, choose, queueOwner]
+  );
+
+  // Keyboard: ↑ ↓ move, Enter adds the highlighted product (or looks up a typed/scanned barcode), Esc closes.
+  function onSearchKeyDown(e) {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      setActiveIndex((i) => Math.min(i + 1, Math.max(results.length - 1, 0)));
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      setActiveIndex((i) => Math.max(i - 1, 0));
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      clearTimeout(searchTimer.current);
+      if (results[activeIndex]) choose(results[activeIndex]);
+      else if (query.trim()) { handleBarcodeScan(query.trim()); setQuery(""); setSearching(false); }
+    } else if (e.key === "Escape") {
+      setSearchOpen(false);
+      setQuery("");
+      setResults([]);
+    }
+  }
+
+  // ── cart mutations ────────────────────────────────────────────────────────
+  function pricingQuantityFor(line, quantity) {
+    const key = cartKey(line.product, line.unit, line.variant);
+    return cart
+      .filter((item) => item.product.id === line.product.id && item.unit.id === line.unit.id)
+      .reduce((sum, item) => sum + (cartKey(item.product, item.unit, item.variant) === key ? quantity : item.quantity), 0);
+  }
+
+  function changeQty(line, delta) {
+    const quantity = line.quantity + delta;
+    const key = cartKey(line.product, line.unit, line.variant);
+    if (quantity > 0 && delta > 0) {
+      const stockLimit = stockAfterQueuedSales(line.product, line.variant, pendingSales, branchId);
+      if (quantity * Number(line.unit.conversion_factor ?? 1) > stockLimit) {
+        setError(`Only ${fmtQty(Math.max(0, stockLimit))} ${line.unit.unit?.name ?? "unit(s)"} remain in branch stock after pending offline sales.`);
+        return;
+      }
+    }
+    setCart((c) =>
+      quantity <= 0
+        ? c.filter((item) => cartKey(item.product, item.unit, item.variant) !== key)
+        : c.map((item) => cartKey(item.product, item.unit, item.variant) === key ? { ...item, quantity, unitPrice: null, quote: null, quoteError: null } : item)
+    );
+    if (quantity > 0) quoteLine(line, quantity, line.requestedPrice || null, pricingQuantityFor(line, quantity));
+  }
+
+  function setQtyDirect(line, raw) {
+    const next = Math.floor(Number(raw));
+    if (!Number.isFinite(next) || next < 1 || next === line.quantity) return;
+    changeQty(line, next - line.quantity);
+  }
+
+  function changeRequestedPrice(line, value) {
+    const key = cartKey(line.product, line.unit, line.variant);
+    setCart((current) => current.map((item) => cartKey(item.product, item.unit, item.variant) === key
+      ? { ...item, requestedPrice: value, unitPrice: null, quote: null, quoteError: null }
+      : item));
+    if (value !== "") quoteLine(line, line.quantity, value, pricingQuantityFor(line, line.quantity));
+  }
+
+  function changeLineUnit(line, unitId) {
+    const options = (line.product.units ?? []).filter((unit) => unit.is_sellable !== false && (rules.allow_alternate_units || unit.is_base));
+    const nextUnit = options.find((unit) => String(unit.id) === String(unitId));
+    if (!nextUnit || String(nextUnit.id) === String(line.unit.id)) return;
+    const stockLimit = stockAfterQueuedSales(line.product, line.variant, pendingSales, branchId);
+    if (line.product.track_stock !== false && !line.product.allow_negative_stock && line.quantity * Number(nextUnit.conversion_factor ?? 1) > stockLimit) {
+      setError(`There is not enough stock to sell ${line.quantity} ${unitLabel(nextUnit)} of "${line.product.name}".`);
+      return;
+    }
+    const oldKey = cartKey(line.product, line.unit, line.variant);
+    const nextKey = cartKey(line.product, nextUnit, line.variant);
+    const existing = cart.find((item) => cartKey(item.product, item.unit, item.variant) === nextKey);
+    const mergedQuantity = line.quantity + (existing?.quantity ?? 0);
+    if (line.product.track_stock !== false && !line.product.allow_negative_stock && mergedQuantity * Number(nextUnit.conversion_factor ?? 1) > stockLimit) {
+      setError(`Combining these lines would exceed available stock for "${line.product.name}".`);
+      return;
+    }
+    const nextLine = { ...line, unit: nextUnit, quantity: mergedQuantity, unitPrice: null, quote: null, quoteError: null };
+    setCart((current) => {
+      if (existing) return current.filter((item) => cartKey(item.product, item.unit, item.variant) !== oldKey && cartKey(item.product, item.unit, item.variant) !== nextKey).concat(nextLine);
+      return current.map((item) => cartKey(item.product, item.unit, item.variant) === oldKey ? nextLine : item);
+    });
+    const pricingQuantity = cart.filter((item) => item.product.id === line.product.id && String(item.unit.id) === String(nextUnit.id))
+      .reduce((sum, item) => sum + item.quantity, line.quantity);
+    quoteLine(nextLine, mergedQuantity, line.requestedPrice || null, pricingQuantity);
+  }
+
+  // ── totals ────────────────────────────────────────────────────────────────
+  const subtotal = useMemo(
+    () => cart.reduce((sum, l) => sum + l.quantity * (l.unitPrice ?? 0), 0),
+    [cart]
+  );
+  const itemCount = useMemo(() => cart.reduce((sum, l) => sum + l.quantity, 0), [cart]);
+  const total = Math.max(0, subtotal - Number(discount || 0));
+  const offlineSelling = !online || apiUnavailable;
+
+  // ── payments ──────────────────────────────────────────────────────────────
+  const isSingle = payments.length === 1;
+  const totalCents = cents(total);
+  // One row with a blank amount means "exact payment".
+  const effCents = (p) => (isSingle && p.amount === "" && !payLater ? totalCents : cents(p.amount));
+  const paidCents = payments.reduce((sum, p) => sum + effCents(p), 0);
+  const cashCents = payments.filter((p) => p.method === "cash").reduce((sum, p) => sum + effCents(p), 0);
+  const remainingCents = Math.max(0, totalCents - paidCents);
+  const changeCents = Math.max(0, paidCents - totalCents);
+  const catalogIsStale = catalogSavedAt && Date.now() - new Date(catalogSavedAt).getTime() > 24 * 60 * 60 * 1000;
+  const needsAttentionCount = pendingSales.filter((sale) => sale.status === "needs_attention").length;
+  const shortfallOk = remainingCents > 0 && !!customer &&
+    (paidCents > 0 ? (rules.allow_partial || rules.allow_credit) : rules.allow_credit);
+  const customerOk = rules.customer_mode !== "required" || !!customer;
+  const paymentsValid =
+    totalCents > 0 &&
+    (remainingCents === 0 || shortfallOk) &&
+    changeCents <= cashCents &&               // change can only come out of cash
+    (payLater || payments.every((p) => effCents(p) > 0));
+
+  // Tell the cashier exactly why the button is disabled.
+  const blockReason = (() => {
+    if (cart.length === 0) return "Add a product to start a sale.";
+    if (!branchId || !inventoryBranch.valid) return "Choose a valid stock branch.";
+    if (cart.some((l) => l.product.pricing_mode === "negotiable" && !can("negotiate-price"))) return "A negotiable item needs the negotiate-price permission.";
+    if (cart.some((l) => l.unitPrice == null)) return "Waiting for item prices.";
+    if (!customerOk) return "Select a customer to continue.";
+    if (remainingCents > 0 && !shortfallOk) return `Payment is short by ${money(remainingCents / 100)}.`;
+    if (changeCents > cashCents) return "Change can only be given from cash.";
+    if (!paymentsValid) return "Enter an amount for each payment.";
+    return null;
+  })();
+
+  async function retrySavedSale(sale) {
+    await offlineSaleQueue.put({ ...sale, status: "pending", error: null });
+    await refreshPendingSales();
+    syncPendingSales();
+  }
+
+  const updatePayment = (i, patch) =>
+    setPayments((rows) => rows.map((row, idx) => (idx === i ? { ...row, ...patch } : row)));
+
+  function changeMethod(i, method) {
+    // A single non-cash payment is always the exact total.
+    updatePayment(i, { method, ...(isSingle && method !== "cash" && !payLater ? { amount: "" } : {}) });
+  }
+
+  function addPayment() {
+    setPayments((rows) => {
+      const used = new Set(rows.map((row) => row.method));
+      const next = payOptions.find((m) => !used.has(m.value));
+      return next ? [...rows, { method: next.value, amount: "" }] : rows;
+    });
+  }
+
+  function removePayment(i) {
+    setPayments((rows) => {
+      const next = rows.filter((_, idx) => idx !== i);
+      return next.length === 1 ? [{ ...next[0], amount: "" }] : next;  // back to simple mode
+    });
+  }
+
+  function fillRest(i) {
+    updatePayment(i, { amount: String((effCents(payments[i]) + remainingCents) / 100) });
+  }
+
+  // ── complete sale ─────────────────────────────────────────────────────────
+  async function completeSale() {
+    if (cart.length === 0) return;
+    if (!branchId) { setError("Select a stock branch before completing a sale."); return; }
+    setSubmitting(true);
+    setError(null);
+    const payload = {
+      idempotency_key: crypto.randomUUID(),
+      items: cart.map((l) => ({
+        product_id: l.product.id,
+        unit_id: l.unit.id,
+        variant_id: l.variant?.id ?? null,
+        quantity: l.quantity,
+        requested_price: l.requestedPrice || null,
+      })),
+      discount_amount: discount || 0,
+      workflow_id: workflow.id,
+      customer_id: customer?.id ?? null,
+      payments: payments.map((p) => {
+        const opt = payOptions.find((o) => o.value === p.method);
+        const isAccount = p.method.startsWith("a:");
+        return {
+          method: isAccount ? (opt?.account?.account_type === "mobile_wallet" ? "mobile_wallet" : "bank_transfer")
+            : p.method,
+          bank_account_id: isAccount ? Number(p.method.slice(2)) : null,
+          amount: effCents(p) / 100,
+        };
+      }).filter((p) => p.amount > 0),
+      branch_id: branchId,
+    };
+    const stockSnapshot = cart.map((line) => ({
+      productId: line.product.id,
+      name: line.product.name,
+      available: Number.isFinite(availableStockBase(line.product, line.variant))
+        ? fmtQty(availableStockBase(line.product, line.variant))
+        : "untracked",
+      unit: line.unit.unit?.name ?? "base units",
+      variantId: line.variant?.id ?? null,
+    }));
+    const record = (status, extra = {}) => ({
+      id: payload.idempotency_key,
+      owner: queueOwner,
+      branchId,
+      createdAt: new Date().toISOString(),
+      status,
+      estimatedTotal: total,
+      cashTendered: cashCents / 100,
+      stockSnapshotAt: catalogSavedAt,
+      stockSnapshot,
+      payload,
+      ...extra,
+    });
+    try {
+      await offlineSaleQueue.put(record("pending"));
+      if (!navigator.onLine) throw new TypeError("Device is offline");
+      // A previous search or quote may have failed while the server was down.
+      // Always retry the actual sale request instead of trusting a stale UI flag.
+      setApiUnavailable(false);
+      const result = await apiService.completeSale(token, payload);
+      setApiUnavailable(false);
+      await offlineSaleQueue.remove(payload.idempotency_key);
+      resetSale();
+      if (result?.receipt?.id) navigate(`/${accountCode}/v1/sales/receipts/${result.receipt.id}`);
+    } catch (err) {
+      if (err.status && err.status >= 400 && err.status < 500) {
+        const stockError = explainStockConflict(err.message, { stockSnapshotAt: catalogSavedAt, stockSnapshot });
+        await offlineSaleQueue.put(record("needs_attention", { error: stockError }));
+        await refreshPendingSales();
+        setError(stockError);
+      } else {
+        try {
+          if (err.status >= 500) {
+            setApiUnavailable(false);
+            setRecoveryMessage(`The sales server responded with error ${err.status}. The sale is saved on this device; check the server logs and retry.`);
+          } else if (navigator.onLine) {
+            setApiUnavailable(true);
+          }
+          await refreshPendingSales();
+          if (!(err.status >= 500)) setRecoveryMessage("Sale saved on this device and will retry when the connection returns. It is not confirmed yet.");
+          resetSale();
+          setError(null);
+        } catch {
+          setError("Could not reach the server and this device could not save the sale. Keep the POS open and do not submit it again until the connection is restored.");
+        }
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  // ── render ────────────────────────────────────────────────────────────────
+  const statusTone = offlineSelling
+    ? "border-amber-500/30 bg-amber-500/10 text-amber-900"
+    : "border-emerald-500/20 bg-emerald-500/5 text-charcoal";
+  const noBranch = inventoryBranch.needsSelection || !inventoryBranch.valid;
+  const canSell = can("sales.pos.create");
+
+  return (
+    <div className="space-y-3 pb-24 md:pb-0">
+      {/* ── Status strip: one line, details only when something needs attention ── */}
+      <section role={offlineSelling ? "alert" : "status"} className={`rounded-card border px-4 py-3 ${statusTone}`}>
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+          <div className="flex min-w-0 items-center gap-3">
+            {!online ? <WifiOff size={18} /> : apiUnavailable ? <AlertTriangle size={18} /> : <Wifi size={18} className="text-emerald-700" />}
+            <div className="min-w-0">
+              <p className="text-sm font-semibold">
+                {!online ? "Offline — sales are saved on this device"
+                  : apiUnavailable ? "Can't reach the sales server — saved prices are estimates"
+                  : "Connected"}
+              </p>
+              <p className="flex flex-wrap items-center gap-x-3 text-xs text-charcoal/60">
+                <span className="inline-flex items-center gap-1">
+                  {catalogSavedAt ? <CheckCircle2 size={13} className="text-emerald-700" /> : <AlertTriangle size={13} className="text-amber-700" />}
+                  {catalogSavedAt ? `${catalogProductCount} products saved for offline` : "Offline catalog not prepared"}
+                </span>
+                {catalogSavedAt && <span className="inline-flex items-center gap-1"><Clock3 size={13} />Synced {new Date(catalogSavedAt).toLocaleString()}</span>}
+                {catalogIsStale && <span className="font-medium text-amber-800">Over 24 hours old — refresh before relying on stock or prices.</span>}
+              </p>
+            </div>
+          </div>
+          <OfflineCatalogSync owner={queueOwner} branchId={branchId}
+            hasSnapshot={Boolean(catalogSavedAt)}
+            onSynced={(snapshot) => { setCatalogSavedAt(snapshot.savedAt); setCatalogProductCount(snapshot.products.length); }} />
+        </div>
+      </section>
+
+      {recoveryMessage && (
+        <p role="status" className="flex items-start justify-between gap-3 rounded-field bg-softlime/30 p-3 text-sm text-olive-dark">
+          <span>{recoveryMessage}</span>
+          <button type="button" aria-label="Dismiss message" className="shrink-0 text-olive-dark/60 hover:text-olive-dark" onClick={() => setRecoveryMessage("")}><X size={16} /></button>
+        </p>
+      )}
+
+      {/* ── Sync queue: collapsed unless a sale needs attention ── */}
+      {pendingSales.length > 0 && (
+        <details className="card group" open={needsAttentionCount > 0}>
+          <summary className="flex cursor-pointer list-none flex-wrap items-center justify-between gap-3">
+            <span className="flex items-center gap-2 font-semibold text-charcoal">
+              <ChevronDown size={16} className="transition group-open:rotate-180" />
+              {pendingSales.length} sale{pendingSales.length === 1 ? "" : "s"} waiting to sync
+              {needsAttentionCount > 0 && <span className="rounded-full bg-coral/10 px-2 py-0.5 text-xs font-medium text-coral">{needsAttentionCount} need{needsAttentionCount === 1 ? "s" : ""} attention</span>}
+            </span>
+            {online && (
+              <button type="button" className="btn-secondary inline-flex items-center gap-2 px-3 py-1.5 text-sm" disabled={syncingSales}
+                onClick={(e) => { e.preventDefault(); syncPendingSales(); }}>
+                <RotateCcw size={15} className={syncingSales ? "animate-spin" : ""} />{syncingSales ? "Syncing…" : "Sync now"}
+              </button>
+            )}
+          </summary>
+          <p className="mt-2 text-xs text-charcoal/55">These sales are not confirmed until the server accepts them.</p>
+          <div className="mt-2 divide-y divide-charcoal/10">
+            {pendingSales.map((sale) => (
+              <div key={sale.id} className="flex flex-wrap items-center justify-between gap-3 py-2.5 text-sm">
+                <div className="min-w-0">
+                  <p className="font-medium text-charcoal">{new Date(sale.createdAt).toLocaleString()} · {sale.payload.items.length} line(s) · about {money(sale.estimatedTotal)}</p>
+                  <p className={sale.status === "needs_attention" ? "font-medium text-coral" : "text-amber-800"}>
+                    {sale.status === "needs_attention" ? sale.error : "Waiting for server confirmation"}
+                  </p>
+                </div>
+                {online && sale.status === "needs_attention" && (
+                  <button type="button" className="btn-secondary px-3 py-1.5 text-sm" onClick={() => retrySavedSale(sale)}>Retry</button>
+                )}
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
+
+      <div className="grid gap-6 md:grid-cols-[1fr_340px]">
+        {/* ── Left: branch, search, cart ── */}
+        <div className="min-w-0">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+            <BranchStockSelector inventoryBranch={inventoryBranch} label="Selling from" />
+            {isBranchHead && <span className="text-xs text-charcoal/55">Product details are shared; stock belongs to this branch.</span>}
+          </div>
+          {inventoryBranch.needsSelection && <p className="mb-3 text-sm text-coral">Choose a branch to start selling.</p>}
+          {!inventoryBranch.valid && <p className="mb-3 text-sm text-coral">Your assigned branch is unavailable. Ask the shop owner to review your assignment.</p>}
+
+          {/* Search */}
+          <div className="relative" ref={searchBoxRef}>
+            <Search size={18} className="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 text-charcoal/40" />
+            <input
+              ref={searchRef}
+              autoFocus
+              role="combobox"
+              aria-expanded={searchOpen && results.length > 0}
+              aria-controls="pos-results"
+              aria-label="Search or scan a product"
+              className="field-input pl-11 pr-20"
+              placeholder="Scan a barcode or search by name or SKU"
+              value={query}
+              onChange={(e) => search(e.target.value)}
+              onFocus={() => setSearchOpen(true)}
+              onKeyDown={onSearchKeyDown}
+              disabled={inventoryBranch.loading || !branchId || !inventoryBranch.valid}
+            />
+            <div className="absolute right-3 top-1/2 flex -translate-y-1/2 items-center gap-2">
+              {query && (
+                <button type="button" aria-label="Clear search" className="text-charcoal/40 hover:text-charcoal"
+                  onClick={() => { setQuery(""); setResults([]); searchRef.current?.focus(); }}>
+                  <X size={16} />
+                </button>
+              )}
+              <button type="button" aria-label="Scan with camera" onClick={() => setShowScanner(true)}
+                disabled={!branchId || !inventoryBranch.valid}
+                className="text-charcoal/40 transition hover:text-charcoal disabled:opacity-40">
+                <ScanLine size={18} />
+              </button>
+            </div>
+
+            {searchOpen && query && (
+              <div id="pos-results" role="listbox"
+                className="absolute z-20 mt-1 w-full overflow-hidden rounded-field border border-charcoal/10 bg-ivory shadow-lg">
+                {results.map((p, i) => {
+                  const stock = Number(p.available_stock ?? 0);
+                  return (
+                    <button key={p.id} type="button" role="option" aria-selected={i === activeIndex}
+                      className={`flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-sm ${i === activeIndex ? "bg-warmcream" : ""} hover:bg-warmcream`}
+                      onMouseEnter={() => setActiveIndex(i)}
+                      onClick={() => choose(p)}>
+                      <span className="min-w-0 truncate font-medium text-charcoal">
+                        {p.name}
+                        {rules.allow_alternate_units && (p.units ?? []).filter((unit) => unit.is_sellable !== false).length > 1 && (
+                          <span className="block truncate text-xs font-normal text-charcoal/50">Choose base unit or another sale unit</span>
+                        )}
+                      </span>
+                      <span className="shrink-0 text-right">
+                        <span className="block text-charcoal/70">{money(p.bundle?.bundle_price ?? p.base_unit?.selling_price)}</span>
+                        {p.track_stock !== false && (
+                          <span className={`block text-xs ${stock > 0 ? "text-charcoal/45" : "text-coral"}`}>
+                            {stock > 0 ? `${offlineSelling ? "Saved stock" : "In stock"}: ${fmtQty(stock)}` : "Out of stock"}
+                          </span>
+                        )}
+                      </span>
+                    </button>
+                  );
+                })}
+                {searching && results.length === 0 && <p className="px-4 py-3 text-sm text-charcoal/55">Searching…</p>}
+                {!searching && results.length === 0 && (
+                  <p className="px-4 py-3 text-sm text-charcoal/60">
+                    No match. Press Enter to look it up as a barcode{offlineSelling ? ", or check that the offline catalog is current" : ""}.
+                  </p>
+                )}
+                {results.length > 0 && (
+                  <p className="border-t border-charcoal/10 px-4 py-1.5 text-xs text-charcoal/50">
+                    ↑ ↓ to move · Enter to add · Esc to close{offlineSelling ? " · Results come from the saved catalog and may be out of date" : ""}
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+
+          {error && (
+            <p role="alert" className="mt-3 flex items-start justify-between gap-3 rounded-field bg-coral/10 px-3 py-2 text-sm text-coral">
+              <span>{error}</span>
+              <button type="button" aria-label="Dismiss error" className="shrink-0 opacity-70 hover:opacity-100" onClick={() => setError(null)}><X size={16} /></button>
+            </p>
+          )}
+
+          {/* Cart */}
+          <div className="mt-4 flex items-center justify-between">
+            <h3 className="font-display text-base font-semibold text-charcoal">
+              Cart{cart.length > 0 && <span className="ml-2 text-sm font-normal text-charcoal/55">{itemCount} item{itemCount === 1 ? "" : "s"}</span>}
+            </h3>
+            {cart.length > 0 && (
+              <button type="button" className="inline-flex items-center gap-1 text-sm text-charcoal/55 hover:text-coral"
+                onClick={async () => { if (await confirm("Remove all items from this sale?", { title: "Clear cart", danger: true, confirmLabel: "Clear cart" })) resetSale(); }}>
+                <Trash2 size={14} />Clear cart
+              </button>
+            )}
+          </div>
+
+          <div className="mt-2 space-y-2">
+            {cart.map((line) => {
+              const key = cartKey(line.product, line.unit, line.variant);
+              const left = stockAfterQueuedSales(line.product, line.variant, pendingSales, branchId);
+              const lowStock = Number.isFinite(left) && left * 1 <= line.quantity * Number(line.unit.conversion_factor ?? 1) + 2;
+              const unitOptions = (line.product.units ?? []).filter((unit) => unit.is_sellable !== false && (rules.allow_alternate_units || unit.is_base));
+              return (
+                <div key={key} className="card space-y-2 p-3 hover:shadow-none">
+                  <div className="flex items-start gap-3">
+                    <div className="h-12 w-12 shrink-0 overflow-hidden rounded-field bg-charcoal/5">
+                      {line.product.image_url && <img src={line.product.image_url} alt="" className="h-full w-full object-cover" />}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate font-medium text-charcoal">
+                        {line.product.name}
+                        {line.variant && <span className="ml-1 text-sm font-normal text-charcoal/60">· {line.variant.display_label}</span>}
+                      </div>
+                      {unitOptions.length > 1 && (
+                        <label className="mt-1 block max-w-48 text-xs text-charcoal/55">
+                          Sell as
+                          <select aria-label={`Sale unit for ${line.product.name}`} className="field-input mt-1 py-1 text-sm" value={line.unit.id} onChange={(e) => changeLineUnit(line, e.target.value)}>
+                            {unitOptions.map((unit) => <option key={unit.id} value={unit.id}>{unitLabel(unit)}</option>)}
+                          </select>
+                        </label>
+                      )}
+                      {Number(line.unit.conversion_factor ?? 1) !== 1 && (
+                        <p className="text-xs text-charcoal/50">1 {unitLabel(line.unit)} = {fmtQty(line.unit.conversion_factor)} {unitLabel(line.product.base_unit ?? line.product.units?.find((unit) => unit.is_base))}</p>
+                      )}
+                      <div className="text-sm text-charcoal/55">
+                        {line.quoteError && line.unitPrice == null
+                          ? <span className="text-coral">{line.quoteError}</span>
+                          : line.unitPrice == null
+                            ? (line.product.pricing_mode === "negotiable" && !line.requestedPrice ? "Enter the agreed price" : "Calculating price…")
+                            : `${money(line.unitPrice)} each`}
+                      </div>
+                      {line.quote?.offline_estimate && (
+                        <p className="mt-1 inline-flex items-center gap-1 rounded-full bg-amber-500/10 px-2 py-0.5 text-xs font-medium text-amber-800">
+                          <AlertTriangle size={12} />Estimate — the server rechecks price and stock
+                        </p>
+                      )}
+                      {line.product.track_stock !== false && !line.product.allow_negative_stock && (
+                        <p className={`mt-1 text-xs ${lowStock ? "font-medium text-amber-800" : "text-charcoal/45"}`}>
+                          {fmtQty(left / Number(line.unit.conversion_factor ?? 1))} {unitLabel(line.unit)} in branch stock{lowStock ? " — running low" : ""}
+                        </p>
+                      )}
+                    </div>
+                    <div className="flex shrink-0 flex-col items-end gap-2">
+                      <div className="font-semibold text-charcoal">{line.unitPrice == null ? "—" : money(line.quantity * line.unitPrice)}</div>
+                      <div className="flex items-center gap-1 rounded-full border border-charcoal/10 px-1.5 py-0.5">
+                        <button type="button" aria-label={`Decrease ${line.product.name}`} onClick={() => changeQty(line, -1)}
+                          className="rounded-full p-1.5 text-charcoal/60 hover:bg-charcoal/5 hover:text-charcoal">
+                          <Minus size={14} />
+                        </button>
+                        <input
+                          key={line.quantity}
+                          aria-label={`Quantity for ${line.product.name}`}
+                          type="number" min="1" inputMode="numeric"
+                          className="w-10 bg-transparent text-center text-sm outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none"
+                          defaultValue={line.quantity}
+                          onBlur={(e) => setQtyDirect(line, e.target.value)}
+                          onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
+                        />
+                        <button type="button" aria-label={`Increase ${line.product.name}`} onClick={() => changeQty(line, 1)}
+                          className="rounded-full p-1.5 text-charcoal/60 hover:bg-charcoal/5 hover:text-charcoal">
+                          <Plus size={14} />
+                        </button>
+                      </div>
+                      <button type="button" className="text-xs text-charcoal/45 hover:text-coral" onClick={() => changeQty(line, -line.quantity)}>Remove</button>
+                    </div>
+                  </div>
+
+                  {(line.product.pricing_mode === "negotiable" && can("negotiate-price")) || line.product.pricing_mode === "price_range" ? (
+                    <label className="block text-xs text-charcoal/60">
+                      {line.product.pricing_mode === "negotiable" ? "Agreed unit price" : "Sale unit price"}
+                      <input type="number" min="0" step="0.01" className="field-input mt-1 py-1"
+                        value={line.requestedPrice ?? ""} onChange={(e) => changeRequestedPrice(line, e.target.value)} />
+                    </label>
+                  ) : null}
+                  {line.product.pricing_mode === "negotiable" && !can("negotiate-price") && (
+                    <p className="text-xs text-coral">You need permission to negotiate prices. Remove this item or ask a manager.</p>
+                  )}
+                  {line.product.pricing_mode === "wholesale" && (
+                    <p className="text-xs text-charcoal/50">
+                      {line.quote?.tier_min_quantity != null
+                        ? `Tier at ${Number(line.quote.tier_min_quantity)}+ applies to ${Number(line.quote.quantity)} total units.`
+                        : "Regular price applies until the first quantity tier."}
+                    </p>
+                  )}
+                </div>
+              );
+            })}
+            {cart.length === 0 && (
+              <div className="card flex flex-col items-center gap-2 py-12 text-center text-charcoal/55 hover:shadow-none">
+                <ShoppingCart size={28} className="text-charcoal/30" />
+                <p className="font-medium text-charcoal/70">No items yet</p>
+                <p className="text-sm">Scan a barcode or search above. Press <kbd className="rounded border border-charcoal/15 px-1.5 text-xs">/</kbd> to jump to search.</p>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* ── Right: checkout (sticky on desktop, bottom sheet on mobile) ── */}
+        {sheetOpen && <button type="button" aria-label="Close checkout" className="fixed inset-0 z-30 bg-charcoal/40 md:hidden" onClick={() => setSheetOpen(false)} />}
+        <aside
+          aria-label="Checkout"
+          className={`card ${sheetOpen
+            ? "fixed inset-x-0 bottom-0 z-40 max-h-[88vh] overflow-y-auto rounded-b-none rounded-t-2xl shadow-2xl"
+            : "hidden"} md:sticky md:top-4 md:block md:h-fit md:max-h-[calc(100vh-2rem)] md:overflow-y-auto md:rounded-card md:shadow-none`}
+        >
+          <div className="flex items-center justify-between">
+            <h3 className="font-display text-lg font-semibold text-charcoal">Checkout</h3>
+            <button type="button" aria-label="Close checkout" className="text-charcoal/50 hover:text-charcoal md:hidden" onClick={() => setSheetOpen(false)}><X size={20} /></button>
+          </div>
+
+          {(profiles.length > 1 || rules.customer_mode !== "hidden") && (
+            <div className="mt-3 grid gap-2">
+              {profiles.length > 1 && (
+                <select aria-label="Sales flow" className="field-input w-full" value={profileId ?? ""}
+                  onChange={(e) => setProfileId(e.target.value === "" ? null : Number(e.target.value))}>
+                  {profiles.map((p) => <option key={p.id ?? "std"} value={p.id ?? ""}>{p.name}</option>)}
+                </select>
+              )}
+              {rules.customer_mode !== "hidden" && (
+                <select aria-label="Customer" className="field-input w-full" value={customer?.id ?? ""}
+                  onChange={(e) => setCustomer(customers.find((c) => String(c.id) === e.target.value) ?? null)}>
+                  <option value="">{rules.customer_mode === "required" ? "Select customer…" : "Walk-in customer"}</option>
+                  {customers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                </select>
+              )}
+            </div>
+          )}
+
+          <dl className="mt-4 space-y-2 text-sm">
+            <div className="flex justify-between">
+              <dt className="text-charcoal/60">{offlineSelling ? "Estimated subtotal" : "Subtotal"}</dt>
+              <dd className="text-charcoal">{money(subtotal)}</dd>
+            </div>
+            {rules.allow_discount && (
+              <div className="flex items-center justify-between">
+                <dt className="text-charcoal/60"><label htmlFor="pos-discount">Discount (MMK)</label></dt>
+                <dd>
+                  <input id="pos-discount" type="number" min={0} className="field-input w-28 py-1 text-right"
+                    value={discount === 0 ? "" : discount} placeholder="0"
+                    onChange={(e) => setDiscount(Number(e.target.value))} />
+                </dd>
+              </div>
+            )}
+            <div className="flex items-baseline justify-between border-t border-charcoal/10 pt-3">
+              <dt className="font-semibold text-charcoal">{offlineSelling ? "Estimated total" : "Total"}</dt>
+              <dd className="text-2xl font-semibold text-charcoal">{money(total)}</dd>
+            </div>
+          </dl>
+
+          <div className="mt-4 border-t border-charcoal/10 pt-4">
+            <div className="flex items-center justify-between">
+              <span className="text-sm font-semibold text-charcoal">Payment</span>
+              {payments.length < payOptions.length && (
+                <button type="button" className="text-sm font-medium text-olive hover:text-olive-dark" onClick={addPayment}>+ Split payment</button>
+              )}
+            </div>
+
+            {rules.allow_credit && customer && (
+              <label className="mt-2 flex items-center gap-2 text-sm text-charcoal/70">
+                <input type="checkbox" checked={payLater}
+                  onChange={(e) => {
+                    setPayLater(e.target.checked);
+                    if (e.target.checked) setPayments([{ method: payOptions[0]?.value ?? "cash", amount: "" }]);
+                  }} />
+                Customer pays later (credit)
+              </label>
+            )}
+            {payLater && (
+              <p className="mt-2 text-sm text-charcoal/70">
+                Enter what the customer pays now, or leave it blank to put everything on their account.
+              </p>
+            )}
+
+            <div className="mt-2 space-y-2">
+              {payments.map((p, i) => (
+                <div key={i} className="flex items-center gap-2">
+                  <select aria-label="Payment method" className="field-input min-w-0 flex-1" value={p.method}
+                    onChange={(e) => changeMethod(i, e.target.value)}>
+                    {payOptions.filter((m) => m.value === p.method || !payments.some((o) => o.method === m.value)).map((m) => (
+                      <option key={m.value} value={m.value}>{m.label}</option>
+                    ))}
+                  </select>
+                  {(!isSingle || p.method === "cash" || rules.allow_partial || payLater) && (
+                    <input aria-label={`${p.method} amount`} type="number" min="0" step="1" inputMode="numeric"
+                      className="field-input w-28 text-right"
+                      placeholder={isSingle && !payLater ? String(total) : "0"}
+                      value={p.amount}
+                      onChange={(e) => updatePayment(i, { amount: e.target.value })} />
+                  )}
+                  {!isSingle && (
+                    <button type="button" aria-label="Remove payment" className="text-charcoal/40 hover:text-coral" onClick={() => removePayment(i)}>
+                      <X size={16} />
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            {/* Quick cash amounts */}
+            {isSingle && !payLater && payments[0].method === "cash" && total > 0 && (
+              <div className="mt-2 flex flex-wrap gap-2">
+                <button type="button"
+                  className={`rounded-full border px-3 py-1 text-xs ${payments[0].amount === "" ? "border-olive bg-softlime/40 text-olive-dark" : "border-charcoal/15 text-charcoal/70 hover:bg-warmcream"}`}
+                  onClick={() => updatePayment(0, { amount: "" })}>
+                  Exact
+                </button>
+                {cashSuggestions(total).map((v) => (
+                  <button key={v} type="button"
+                    className={`rounded-full border px-3 py-1 text-xs ${String(payments[0].amount) === String(v) ? "border-olive bg-softlime/40 text-olive-dark" : "border-charcoal/15 text-charcoal/70 hover:bg-warmcream"}`}
+                    onClick={() => updatePayment(0, { amount: String(v) })}>
+                    {v.toLocaleString("en-US")}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {!isSingle && (
+              <dl className="mt-3 space-y-1 text-sm">
+                <div className="flex justify-between">
+                  <dt className="text-charcoal/60">Paid</dt>
+                  <dd className="text-charcoal">{money(paidCents / 100)}</dd>
+                </div>
+                {remainingCents > 0 && (
+                  <div className="flex items-center justify-between text-coral">
+                    <dt>Remaining</dt>
+                    <dd className="flex items-center gap-2">
+                      {money(remainingCents / 100)}
+                      <button type="button" className="text-xs font-medium text-olive underline" onClick={() => fillRest(payments.length - 1)}>Fill last row</button>
+                    </dd>
+                  </div>
+                )}
+              </dl>
+            )}
+
+            {changeCents > 0 && (
+              <p className={`mt-3 rounded-field px-3 py-2 text-sm font-medium ${changeCents <= cashCents ? "bg-softlime/30 text-olive-dark" : "bg-coral/10 text-coral"}`}>
+                {changeCents <= cashCents
+                  ? `Change due: ${money(changeCents / 100)}`
+                  : "Change can only be given from cash. Reduce the card or wallet amount."}
+              </p>
+            )}
+            {remainingCents > 0 && shortfallOk && (
+              <p className="mt-2 text-sm text-charcoal">On the customer's account: {money(remainingCents / 100)}</p>
+            )}
+          </div>
+
+          {offlineSelling && (
+            <p className="mt-3 rounded-field border border-amber-500/25 bg-amber-500/10 p-3 text-xs text-amber-900">
+              This sale will be queued with its payment details. Stock counts come from the last sync, and the server checks stock and price when it syncs.
+            </p>
+          )}
+
+          {canSell ? (
+            <>
+              <button type="button" className="btn-primary mt-4 w-full" onClick={completeSale} disabled={submitting || Boolean(blockReason)}>
+                {submitting ? "Saving sale…" : offlineSelling ? `Queue sale · ${money(total)}` : `Complete sale · ${money(total)}`}
+              </button>
+              {blockReason && cart.length > 0 && <p className="mt-2 text-center text-xs text-charcoal/55">{blockReason}</p>}
+            </>
+          ) : (
+            <p className="mt-4 text-sm text-charcoal/60">You can view POS, but completing sales requires the POS create permission.</p>
+          )}
+        </aside>
+      </div>
+
+      {/* Mobile bottom bar */}
+      {!sheetOpen && (
+        <div className="fixed inset-x-0 bottom-0 z-30 border-t border-charcoal/10 bg-ivory/95 px-4 py-3 backdrop-blur md:hidden">
+          <button type="button" className="btn-primary flex w-full items-center justify-between" disabled={cart.length === 0} onClick={() => setSheetOpen(true)}>
+            <span className="inline-flex items-center gap-2"><ShoppingCart size={16} />{itemCount} item{itemCount === 1 ? "" : "s"}</span>
+            <span>Checkout · {money(total)}</span>
+          </button>
+        </div>
+      )}
+
+      <BarcodeScannerModal isOpen={showScanner} onClose={() => setShowScanner(false)} onScan={handleBarcodeScan} />
+
+      {/* Choose the sale unit before adding the product to the cart. */}
+      {unitPicking && (
+        <div role="dialog" aria-modal="true" aria-label={`Choose a sale unit for ${unitPicking.product.name}`}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-charcoal/50 p-4"
+          onKeyDown={(e) => { if (e.key === "Escape") setUnitPicking(null); }}
+          onClick={(e) => { if (e.target === e.currentTarget) setUnitPicking(null); }}>
+          <div className="card w-full max-w-md p-5">
+            <div className="flex items-center justify-between">
+              <h3 className="font-display text-lg font-semibold text-charcoal">Choose sale unit</h3>
+              <button type="button" aria-label="Close" className="text-charcoal/50 hover:text-charcoal" onClick={() => setUnitPicking(null)}><X size={20} /></button>
+            </div>
+            <p className="mt-1 text-sm text-charcoal/60">{unitPicking.product.name}{unitPicking.variant ? ` · ${unitPicking.variant.display_label}` : ""}</p>
+            <div className="mt-3 max-h-80 space-y-2 overflow-y-auto">
+              {(unitPicking.product.units ?? []).filter((unit) => unit.is_sellable !== false).map((unit) => (
+                <button key={unit.id} type="button"
+                  className="flex w-full items-center justify-between rounded-field border border-charcoal/10 px-4 py-3 text-left text-sm hover:bg-warmcream"
+                  onClick={() => addToCart(unitPicking.product, unitPicking.variant, unit)}>
+                  <span>
+                    <span className="block font-medium text-charcoal">{unitLabel(unit)}{unit.is_base ? " · base unit" : ""}</span>
+                    {Number(unit.conversion_factor ?? 1) !== 1 && <span className="mt-0.5 block text-xs text-charcoal/50">1 {unitLabel(unit)} = {fmtQty(unit.conversion_factor)} {unitLabel(unitPicking.product.base_unit ?? unitPicking.product.units?.find((item) => item.is_base))}</span>}
+                  </span>
+                  <span className="font-medium text-charcoal">{money(unit.selling_price ?? 0)}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Variant picker */}
+      {picking && (
+        <div role="dialog" aria-modal="true" aria-label={`Choose a variant of ${picking.product.name}`}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-charcoal/50 p-4"
+          onKeyDown={(e) => { if (e.key === "Escape") setPicking(null); }}
+          onClick={(e) => { if (e.target === e.currentTarget) setPicking(null); }}>
+          <div className="card w-full max-w-md p-5">
+            <div className="flex items-center justify-between">
+              <h3 className="font-display text-lg font-semibold text-charcoal">{picking.product.name}</h3>
+              <button type="button" aria-label="Close" className="text-charcoal/50 hover:text-charcoal" onClick={() => setPicking(null)}><X size={20} /></button>
+            </div>
+            <p className="mt-1 text-sm text-charcoal/60">Choose a variant to add{offlineSelling ? ". Stock is from the last saved snapshot." : "."}</p>
+            <div className="mt-3 max-h-80 space-y-2 overflow-y-auto">
+              {picking.variants.map((v) => {
+                const remainingStock = stockAfterQueuedSales(picking.product, v, pendingSales, branchId);
+                const out = remainingStock <= 0;
+                return (
+                  <button key={v.id} type="button" disabled={out}
+                    className="flex w-full items-center justify-between rounded-field border border-charcoal/10 px-4 py-3 text-left text-sm hover:bg-warmcream disabled:opacity-40"
+                    onClick={() => { setPicking(null); beginAddToCart(picking.product, v); }}>
+                    <span className="font-medium">{v.display_label}</span>
+                    <span className="text-charcoal/50">
+                      {out ? "Out of stock" : `${fmtQty(remainingStock)} available${offlineSelling ? " (saved)" : ""}`}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+
+============================================================
+WEB — components/hooks/utils used by PosPage
+FILE: shopPilot/src/shopAdmin/components/BarcodeScannerModal.jsx
+============================================================
+import { useState, useEffect, useRef } from "react";
+import { X, Camera, Loader2 } from "lucide-react";
+import { Html5Qrcode, Html5QrcodeSupportedFormats } from "html5-qrcode";
+
+const NATIVE_FORMATS = ["ean_13", "ean_8", "upc_a", "upc_e", "code_128", "code_39", "qr_code"];
+const FALLBACK_FORMATS = [
+  Html5QrcodeSupportedFormats.EAN_13,
+  Html5QrcodeSupportedFormats.EAN_8,
+  Html5QrcodeSupportedFormats.UPC_A,
+  Html5QrcodeSupportedFormats.UPC_E,
+  Html5QrcodeSupportedFormats.CODE_128,
+  Html5QrcodeSupportedFormats.CODE_39,
+  Html5QrcodeSupportedFormats.QR_CODE,
+];
+
+export default function BarcodeScannerModal({ isOpen, onClose, onScan }) {
+  const [status, setStatus] = useState("idle"); // idle | starting | scanning | done | error
+  const [error, setError] = useState(null);
+  const [result, setResult] = useState(null);
+  const [session, setSession] = useState(0);
+  const [nativeMode, setNativeMode] = useState(false);
+  const onScanRef = useRef(onScan);
+  const videoRef = useRef(null);
+  const lastStopRef = useRef(Promise.resolve());
+
+  useEffect(() => {
+    onScanRef.current = onScan;
+  }, [onScan]);
+
+  useEffect(() => {
+    if (!isOpen) return undefined;
+
+    let cancelled = false;
+    let handled = false;
+    let stopPromise = null;
+    let startPromise = Promise.resolve();
+    let scanner = null;
+    let stream = null;
+    let scanTimer = null;
+
+    // Reset UI state when the user opens/restarts the scanner session.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setStatus("starting");
+    setError(null);
+    setResult(null);
+    setNativeMode(false);
+
+    const stop = () => {
+      if (!stopPromise) {
+        stopPromise = startPromise.then(async () => {
+          if (scanTimer !== null) window.clearTimeout(scanTimer);
+          scanTimer = null;
+          stream?.getTracks().forEach((track) => track.stop());
+          stream = null;
+          if (videoRef.current) videoRef.current.srcObject = null;
+          try {
+            if (scanner?.isScanning) await scanner.stop();
+          } catch {
+            // Camera may already have been released by the browser.
+          }
+          try {
+            scanner?.clear();
+          } catch {
+            // A failed start has nothing to clear.
+          }
+        });
+        lastStopRef.current = stopPromise;
+      }
+      return stopPromise;
+    };
+
+    const onDecoded = (code) => {
+      if (handled || cancelled || !code) return;
+      handled = true;
+      setResult(code);
+      setStatus("done");
+      stop();
+      onScanRef.current?.(code);
+    };
+
+    startPromise = lastStopRef.current
+      .then(async () => {
+        if (cancelled) return;
+
+        const Detector = window.BarcodeDetector;
+        if (Detector && navigator.mediaDevices?.getUserMedia) {
+          let detector = null;
+          try {
+            const supported = typeof Detector.getSupportedFormats === "function"
+              ? await Detector.getSupportedFormats()
+              : NATIVE_FORMATS;
+            const formats = NATIVE_FORMATS.filter((format) => supported.includes(format));
+            if (formats.length) detector = new Detector({ formats });
+          } catch {
+            // Fall back to html5-qrcode if native decoding isn't available for these formats.
+          }
+
+          if (detector) {
+            stream = await navigator.mediaDevices.getUserMedia({
+              audio: false,
+              video: {
+                facingMode: { ideal: "environment" },
+                width: { ideal: 1280 },
+                height: { ideal: 720 },
+                frameRate: { ideal: 30, max: 30 },
+              },
+            });
+            const videoTrack = stream.getVideoTracks()[0];
+            const capabilities = videoTrack?.getCapabilities?.();
+            if (capabilities?.focusMode?.includes("continuous")) {
+              videoTrack.applyConstraints({ advanced: [{ focusMode: "continuous" }] }).catch(() => {});
+            }
+
+            const video = videoRef.current;
+            if (cancelled || !video) {
+              stream.getTracks().forEach((track) => track.stop());
+              stream = null;
+              return;
+            }
+
+            video.srcObject = stream;
+            await video.play();
+            if (cancelled) return;
+
+            setNativeMode(true);
+            setStatus("scanning");
+            const scanFrame = async () => {
+              if (cancelled || handled) return;
+              if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+                try {
+                  const codes = await detector.detect(video);
+                  if (codes.length) {
+                    onDecoded(codes[0].rawValue);
+                    return;
+                  }
+                } catch {
+                  // Ignore a frame while autofocus or exposure is settling.
+                }
+              }
+              scanTimer = window.setTimeout(scanFrame, 60);
+            };
+            scanFrame();
+            return;
+          }
+        }
+
+        if (cancelled) return;
+        scanner = new Html5Qrcode("reader", {
+          formatsToSupport: FALLBACK_FORMATS,
+          verbose: false,
+        });
+        await scanner.start(
+          { facingMode: "environment" },
+          { fps: 12, qrbox: { width: 320, height: 180 } },
+          onDecoded,
+          () => {} // Ignore expected per-frame no-match events.
+        );
+      })
+      .then(() => {
+        if (!cancelled && !handled) setStatus("scanning");
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setError("Camera access denied or not available");
+          setStatus("error");
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      stop();
+    };
+  }, [isOpen, session]);
+
+  if (!isOpen) return null;
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-charcoal/80 backdrop-blur-sm">
+      <div className="card w-full max-w-md p-6">
+        <div className="mb-4 flex items-center justify-between">
+          <h3 className="flex items-center gap-2 font-display text-lg font-semibold text-charcoal">
+            <Camera size={20} className="text-olive-dark" />
+            Scan Barcode
+          </h3>
+          <button type="button" onClick={onClose} className="text-charcoal/40 transition hover:text-charcoal">
+            <X size={20} />
+          </button>
+        </div>
+
+        <div className="relative h-64 w-full overflow-hidden rounded-field bg-charcoal/5">
+          <video ref={videoRef} muted playsInline className={`h-full w-full object-cover ${nativeMode ? "" : "hidden"}`} />
+          {/* Html5Qrcode owns this element only when native BarcodeDetector isn't supported. */}
+          <div id="reader" className={`h-full w-full ${nativeMode ? "hidden" : ""}`} />
+
+          {status === "starting" && (
+            <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-charcoal/50">
+              <Loader2 className="animate-spin" size={24} />
+              <span className="text-sm">Initializing camera...</span>
+            </div>
+          )}
+          {status === "error" && (
+            <div className="absolute inset-0 flex flex-col items-center justify-center bg-ivory p-4 text-center">
+              <p className="mb-2 text-sm text-coral">{error}</p>
+              <p className="text-xs text-charcoal/50">Allow camera access and use HTTPS or localhost.</p>
+            </div>
+          )}
+          {status === "done" && (
+            <div className="absolute inset-0 flex flex-col items-center justify-center bg-ivory p-4 text-center">
+              <p className="mb-2 text-sm font-medium text-charcoal">Barcode detected</p>
+              <p className="font-mono text-base text-olive-dark">{result}</p>
+              <p className="mt-2 text-xs text-charcoal/60">
+                The barcode was read. Check the POS message to confirm the product was added; a stock warning means this branch has no available stock.
+              </p>
+              <button type="button" onClick={onClose} className="btn-primary mt-3 text-sm">
+                Back to POS
+              </button>
+              <button type="button" onClick={() => setSession((value) => value + 1)} className="btn-secondary mt-3 text-sm">
+                Scan again
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="mt-4 text-center">
+          <p className="text-xs text-charcoal/50">Point your camera at a product barcode to scan it</p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+
+============================================================
+WEB — components/hooks/utils used by PosPage
+FILE: shopPilot/src/shopAdmin/components/BranchStockSelector.jsx
+============================================================
+export default function BranchStockSelector({ inventoryBranch, allowAll = false, label = "Stock branch" }) {
+  const { branches, branchId, setBranchId, loading, isFixed, error } = inventoryBranch;
+
+  if (!inventoryBranch.branchModeEnabled) return null;
+
+  if (isFixed) {
+    return (
+      <div className="text-sm text-charcoal/65" aria-live="polite">
+        {label}: <span className="font-medium text-charcoal">{inventoryBranch.branchName || "Assigned branch"}</span>
+      </div>
+    );
+  }
+
+  return (
+    <label className="flex items-center gap-2 text-sm text-charcoal/70">
+      <span>{label}</span>
+      <select
+        className="field-input w-auto min-w-[11rem] py-2"
+        value={branchId ?? ""}
+        onChange={(event) => setBranchId(event.target.value)}
+        disabled={loading}
+        aria-label={label}
+      >
+        {allowAll ? <option value="">All branches</option> : <option value="">Select a branch</option>}
+        {branches.map((branch) => <option key={branch.id} value={branch.id}>{branch.name}</option>)}
+      </select>
+      {error && <span className="text-coral">{error}</span>}
+    </label>
+  );
+}
+
+
+============================================================
+WEB — components/hooks/utils used by PosPage
+FILE: shopPilot/src/shopAdmin/hooks/useInventoryBranch.js
+============================================================
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import apiService from "../../services/api";
+import { useAuth } from "../../contexts/AuthContext";
+import { usePermissions } from "../../hooks/usePermissions";
+
+export default function useInventoryBranch() {
+  const { token, user } = useAuth();
+  const { isBranchHead, hasValidBranchContext, isUnrestricted } = usePermissions();
+  const staffBranchId = user?.staff?.branch_id;
+  const fixedBranchId = isBranchHead ? user?.branch?.id : staffBranchId;
+  const isFixed = Number.isSafeInteger(Number(fixedBranchId)) && Number(fixedBranchId) > 0;
+  const storageKey = `inventory_branch_${user?.account_code ?? user?.id ?? "current"}`;
+  const cacheKey = `inventory_branches_${user?.account_code ?? user?.id ?? "current"}`;
+  const hasLoadedRef = useRef(false);
+  const [branches, setBranches] = useState([]);
+  const [branchModeEnabled, setBranchModeEnabled] = useState(false);
+  const [branchId, setBranchIdState] = useState(() => {
+    if (isFixed) return String(fixedBranchId);
+    try { return localStorage.getItem(storageKey) || ""; } catch { return ""; }
+  });
+  const [loading, setLoading] = useState(true);
+  const [fixedBranchConfirmed, setFixedBranchConfirmed] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (isFixed) {
+      if (!token) return;
+      let active = true;
+      // only show the loading state the first time, not on background refreshes
+      if (!hasLoadedRef.current) setLoading(true);
+      apiService.getBranches(token)
+        .then((data) => {
+          if (!active) return;
+          const list = (data?.branches ?? data ?? []).filter((branch) => branch.is_active !== false && branch.is_active !== 0);
+          setBranchModeEnabled(Boolean(data?.branch_mode_enabled));
+          const assigned = list.find((branch) => String(branch.id) === String(fixedBranchId));
+          setBranches(assigned ? [assigned] : []);
+          setBranchIdState(assigned ? String(assigned.id) : "");
+          setFixedBranchConfirmed(Boolean(assigned));
+          try { localStorage.setItem(cacheKey, JSON.stringify({ branches: list, branchModeEnabled: Boolean(data?.branch_mode_enabled) })); } catch { /* cache is best effort */ }
+          setError(assigned ? "" : "Your assigned branch is unavailable. Contact the shop owner.");
+          hasLoadedRef.current = true;
+        })
+        .catch((err) => {
+          if (!active) return;
+          try {
+            const cached = JSON.parse(localStorage.getItem(cacheKey) || "null");
+            const assigned = cached?.branches?.find((branch) => String(branch.id) === String(fixedBranchId));
+            if (assigned) {
+              setBranches([assigned]);
+              setBranchIdState(String(assigned.id));
+              setFixedBranchConfirmed(true);
+              setBranchModeEnabled(Boolean(cached.branchModeEnabled));
+              setError("Using the saved branch while offline. Confirm the branch after reconnecting.");
+              return;
+            }
+          } catch { /* cache may be unavailable */ }
+          setFixedBranchConfirmed(false);
+          setError(err.message || "Your branch assignment could not be verified.");
+        })
+        .finally(() => { if (active) setLoading(false); });
+      return () => { active = false; };
+    }
+    if (!isUnrestricted || !token) {
+      // This branch clears persisted owner selection when an account has no stock scope.
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setBranchIdState("");
+      setBranches([]);
+      setFixedBranchConfirmed(false);
+      setLoading(false);
+      return;
+    }
+
+    let active = true;
+    // only show the loading state the first time, not on background refreshes
+    if (!hasLoadedRef.current) setLoading(true);
+    apiService.getBranches(token)
+      .then((data) => {
+        if (!active) return;
+        const list = (data?.branches ?? data ?? []).filter((branch) => branch.is_active !== false && branch.is_active !== 0);
+        setBranchModeEnabled(Boolean(data?.branch_mode_enabled));
+        setBranches(list);
+        try { localStorage.setItem(cacheKey, JSON.stringify({ branches: list, branchModeEnabled: Boolean(data?.branch_mode_enabled) })); } catch { /* cache is best effort */ }
+        let saved;
+        try { saved = localStorage.getItem(storageKey); } catch { saved = null; }
+        const selected = list.find((branch) => String(branch.id) === saved);
+        if (selected) setBranchIdState(String(selected.id));
+        else if (list.length > 0) {
+          setBranchIdState(String(list[0].id));
+          try { localStorage.setItem(storageKey, String(list[0].id)); } catch { /* preference is best effort */ }
+        } else setBranchIdState("");
+        setError("");
+        hasLoadedRef.current = true;
+      })
+      .catch((err) => {
+        if (!active) return;
+        try {
+          const cached = JSON.parse(localStorage.getItem(cacheKey) || "null");
+          if (Array.isArray(cached?.branches)) {
+            setBranches(cached.branches);
+            setBranchModeEnabled(Boolean(cached.branchModeEnabled));
+            const selected = cached.branches.find((branch) => String(branch.id) === String(localStorage.getItem(storageKey)));
+            if (selected) setBranchIdState(String(selected.id));
+            setError("Using saved branches while offline. Recheck branch availability after reconnecting.");
+            return;
+          }
+        } catch { /* cache may be unavailable */ }
+        setBranches([]);
+        setBranchModeEnabled(false);
+        setBranchIdState("");
+        setError(err.message || "Branches could not be loaded.");
+      })
+      .finally(() => { if (active) setLoading(false); });
+
+    return () => { active = false; };
+  }, [token, isFixed, fixedBranchId, isUnrestricted, storageKey, cacheKey]);
+
+  const setBranchId = useCallback((value) => {
+    const next = value ? String(value) : "";
+    setBranchIdState(next);
+    try {
+      if (next) localStorage.setItem(storageKey, next);
+      else localStorage.removeItem(storageKey);
+    } catch { /* preference is best effort */ }
+  }, [storageKey]);
+
+  const branch = useMemo(() => branches.find((item) => String(item.id) === String(branchId)), [branches, branchId]);
+  const valid = isBranchHead
+    ? hasValidBranchContext && fixedBranchConfirmed
+    : (isFixed ? fixedBranchConfirmed : (!branchModeEnabled || Boolean(branchId && branches.some((item) => String(item.id) === String(branchId)))));
+
+  return {
+    branches,
+    branchModeEnabled,
+    branchId: branchId || null,
+    setBranchId,
+    branchName: branch?.name ?? user?.branch?.name ?? "",
+    loading,
+    error,
+    isFixed,
+    valid,
+    needsSelection: !loading && branches.length > 1 && !branchId,
+  };
+}
+
+
+============================================================
+WEB — offline sale support
+FILE: shopPilot/src/features/sales/offlineSaleQueue.js
+============================================================
+const DB_NAME = "solvera-pos-recovery";
+const STORE = "sales";
+const CACHE = "pos-cache";
+const DB_VERSION = 2;
+
+function openDb() {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(DB_NAME, DB_VERSION);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE, { keyPath: "id" });
+      if (!db.objectStoreNames.contains(CACHE)) db.createObjectStore(CACHE, { keyPath: "id" });
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+async function transact(storeName, mode, action) {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, mode);
+    const store = tx.objectStore(storeName);
+    const request = action(store);
+    tx.oncomplete = () => { db.close(); resolve(request?.result); };
+    tx.onerror = () => { db.close(); reject(tx.error); };
+    tx.onabort = () => { db.close(); reject(tx.error); };
+  });
+}
+
+export const offlineSaleQueue = {
+  list: () => transact(STORE, "readonly", (store) => store.getAll()),
+  put: (sale) => transact(STORE, "readwrite", (store) => store.put(sale)),
+  remove: (id) => transact(STORE, "readwrite", (store) => store.delete(id)),
+  getCache: (id) => transact(CACHE, "readonly", (store) => store.get(id)),
+  putCache: (value) => transact(CACHE, "readwrite", (store) => store.put(value)),
+  listCache: () => transact(CACHE, "readonly", (store) => store.getAll()),
+};
+
+
+============================================================
+WEB — offline sale support
+FILE: shopPilot/src/features/sales/OfflineCatalogSync.jsx
+============================================================
+import { useEffect, useState } from "react";
+import { Download, RefreshCw } from "lucide-react";
+import apiService from "../../services/api";
+import { useAuth } from "../../contexts/AuthContext";
+import { syncOfflineCatalog } from "./offlineModuleData";
+
+export default function OfflineCatalogSync({ owner, branchId, onSynced, hasSnapshot = false }) {
+  const { token } = useAuth();
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+  const [online, setOnline] = useState(() => navigator.onLine);
+
+  useEffect(() => {
+    const update = () => setOnline(navigator.onLine);
+    window.addEventListener("online", update); window.addEventListener("offline", update);
+    return () => { window.removeEventListener("online", update); window.removeEventListener("offline", update); };
+  }, []);
+
+  async function sync() {
+    if (!online || !branchId) return;
+    setBusy(true); setError(""); setMessage("");
+    try {
+      const snapshot = await syncOfflineCatalog(apiService, token, owner, branchId);
+      setMessage(`${snapshot.products.length} products saved for offline use.`);
+      onSynced?.(snapshot);
+    } catch (e) {
+      setError(e.message || "Catalog sync failed. Your previous offline catalog is kept.");
+    } finally { setBusy(false); }
+  }
+
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <button type="button" className="btn-secondary inline-flex items-center gap-2" onClick={sync} disabled={busy || !online || !branchId}>
+        {busy ? <RefreshCw size={16} className="animate-spin" /> : <Download size={16} />}
+        {busy ? "Preparing offline catalog…" : hasSnapshot ? "Refresh offline catalog" : "Prepare POS for offline"}
+      </button>
+      {busy && <span className="h-1.5 w-28 overflow-hidden rounded-full bg-charcoal/10" aria-label="Catalog sync in progress"><span className="block h-full w-1/2 animate-pulse rounded-full bg-olive" /></span>}
+      {message && <span role="status" className="text-xs text-olive">{message}</span>}
+      {error && <span role="alert" className="text-xs text-coral">{error}</span>}
+    </div>
+  );
+}
+
+
+============================================================
+WEB — offline sale support
+FILE: shopPilot/src/features/sales/offlineModuleData.js
+============================================================
+import { offlineSaleQueue } from "./offlineSaleQueue";
+
+const root = (owner, branchId) => `pos:${owner}:offline:${branchId || "all"}`;
+
+export async function syncOfflineCatalog(api, token, owner, branchId) {
+  const base = root(owner, branchId);
+  const products = [];
+  let page = 1;
+  while (true) {
+    const response = await api.getProducts(token, { page, per_page: 100, branch_id: branchId });
+    const pager = response?.products;
+    if (!pager || !Array.isArray(pager.data)) throw new Error("The server returned an incomplete product catalog.");
+    const rows = pager.data;
+    const lastPage = Number(pager.last_page ?? 1);
+    for (let offset = 0; offset < rows.length; offset += 8) {
+      const batch = rows.slice(offset, offset + 8);
+      const detailed = await Promise.all(batch.map(async (row) => {
+        const detailResponse = await api.getProduct(token, row.id, { branch_id: branchId });
+        const product = detailResponse?.product ?? detailResponse;
+        let variants = [];
+        if (product.stock_mode === "from_variants") {
+          variants = await api.getVariants(token, product.id, branchId);
+        }
+        const activeVariants = (variants?.data ?? variants ?? []).filter((item) => item.status === "active");
+        return {
+          ...row,
+          ...product,
+          variants: activeVariants,
+          stock_snapshot: {
+            branch_id: branchId || null,
+            captured_at: new Date().toISOString(),
+            available_stock: product.available_stock ?? row.available_stock ?? null,
+            variants: activeVariants.map((variant) => ({ id: variant.id, available_stock: variant.current_stock ?? "0.0000" })),
+          },
+        };
+      }));
+      products.push(...detailed);
+    }
+    if (page >= lastPage || rows.length === 0) break;
+    page += 1;
+  }
+
+  const snapshot = { id: `${base}:catalog`, owner, branchId: branchId || null, savedAt: new Date().toISOString(), products };
+  await offlineSaleQueue.putCache(snapshot);
+  return snapshot;
+}
+
+export async function getOfflineCatalog(owner, branchId) {
+  return (await offlineSaleQueue.getCache(`${root(owner, branchId)}:catalog`)) ?? null;
+}
+
+export const offlineDataKey = (owner, branchId, type, id = "list") =>
+  `${root(owner, branchId)}:${type}:${id}`;
+
+
+============================================================
+WEB — components/hooks/utils used by PosPage
+FILE: shopPilot/src/utils/currency.js
+============================================================
+import i18n from "../i18n/config";
+
+export function formatMMK(value, language = i18n.language) {
+  const amount = Number(value ?? 0);
+  const formatted = Number.isFinite(amount)
+    ? Math.round(amount).toLocaleString(language?.startsWith("mm") ? "my-MM" : "en-US", { maximumFractionDigits: 0 })
+    : "0";
+  return language?.startsWith("mm") ? `${formatted} ကျပ်` : `${formatted} MMK`;
+}
+
+export function tenderLabel(type, language = i18n.language) {
+  const labels = {
+    cash: ["Cash", "ငွေသား"], card: ["Card", "ကတ်"], bank_transfer: ["Bank transfer", "ဘဏ်ငွေလွှဲ"],
+    kbzpay: ["KBZPay", "KBZPay"], wavepay: ["WavePay", "WavePay"], aya_pay: ["AYA Pay", "AYA Pay"],
+    cb_pay: ["CB Pay", "CB Pay"], uab_pay: ["uabpay", "uabpay"], ok_dollar: ["OK Dollar", "OK Dollar"],
+    other_wallet: ["Other mobile wallet", "အခြားမိုဘိုင်းငွေပေးချေမှု"], mobile_wallet: ["Mobile wallet", "မိုဘိုင်းငွေပေးချေမှု"],
+  };
+  const fallback = String(type ?? "cash").replaceAll("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
+  const [english, burmese] = labels[type] ?? [fallback, fallback];
+  return language?.startsWith("mm") ? burmese : english;
+}
+
+export function tenderTypeFromName(name) {
+  const provider = String(name ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "_");
+  if (provider.includes("kbz")) return "kbzpay";
+  if (provider.includes("wave")) return "wavepay";
+  if (provider.includes("aya")) return "aya_pay";
+  if (provider.includes("cb")) return "cb_pay";
+  if (provider.includes("uab")) return "uab_pay";
+  if (provider.includes("ok_dollar") || provider.includes("okdollar")) return "ok_dollar";
+  return provider && !["wallet", "mobile_wallet", "other", "other_wallet"].includes(provider) ? provider : "other_wallet";
+}
+
+
+============================================================
+MOBILE — solvera-retail-mobile (React Native)
+FILE: solvera-retail-mobile/src/features/sales/PosScreen.js
+============================================================
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ActivityIndicator, Alert, Modal, Pressable, RefreshControl, ScrollView, Text, TextInput, View } from "react-native";
+import { SafeAreaView } from "react-native-safe-area-context";
+import { useFocusEffect } from "expo-router";
+import { Camera, Minus, Plus, Search, ShoppingCart, Trash2, UserRound, X } from "lucide-react-native";
+import { useAuth } from "../../contexts/AuthContext";
+import { useCart, linePrice } from "../../contexts/CartContext";
+import { usePermissions } from "../../hooks/usePermissions";
+import useDebounce from "../../hooks/useDebounce";
+import apiService from "../../services/api";
+import { fontFamily, useTheme } from "../../theme";
+import { Row, SearchPill } from "../common/Ui";
+import BarcodeScanner from "../common/BarcodeScanner";
+
+const rowsOf = (value, key) => { const v = key ? value?.[key] ?? value : value; return Array.isArray(v) ? v : Array.isArray(v?.data) ? v.data : []; };
+const money = (value) => `${new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 }).format(Number(value ?? 0))} Ks`;
+const qty = (value) => Number(value ?? 0).toLocaleString("en-US", { maximumFractionDigits: 4 });
+const num = (value) => { const n = Number(value); return Number.isFinite(n) ? n : 0; };
+const uuid = () => "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => { const r = Math.random() * 16 | 0; return (c === "x" ? r : (r & 0x3 | 0x8)).toString(16); });
+const methodLabel = { cash: "Cash", card: "Card", mobile_wallet: "Mobile wallet", bank_transfer: "Bank transfer" };
+const variantLabel = (v) => v?.display_label || v?.name || Object.values(v?.attributes || {}).join(" / ") || `Variant ${v?.id}`;
+
+const locationOptions = (data, key) => rowsOf(data, key).filter((row) => row && typeof row === "object" && (row.id ?? row.branch_id) != null).map((row) => { const id = row.id ?? row.branch_id; const name = row.name ?? row.branch_name ?? row.label ?? row.branch?.name; return { ...row, id, name: typeof name === "string" && name.trim() ? name.trim() : `${key === "warehouses" ? "Warehouse" : "Branch"} ${id}` }; });
+const branchOptions = (data, user) => { const rows = locationOptions(data, "branches"); const staff = user?.staff; const ownId = staff?.branch_id ?? user?.branch?.id; const ownName = staff?.branch?.name ?? user?.branch?.name; if (ownId != null && !rows.some((row) => String(row.id) === String(ownId))) rows.unshift({ id: ownId, name: ownName || "My branch" }); return rows; };
+
+const DEFAULT_RULES = { customer_mode: "optional", allow_discount: true, max_discount_percent: null, allowed_payment_methods: ["cash", "card", "mobile_wallet", "bank_transfer"], allow_partial: false, allow_credit: false, allow_alternate_units: false };
+const wfKey = (w) => String(w?.id ?? "standard");
+
+function availableStock(product, variant) {
+  if (product?.track_stock === false || product?.allow_negative_stock) return Infinity;
+  if (product?.stock_mode === "from_variants") return Number(variant?.current_stock ?? 0);
+  return Number(product?.available_stock ?? product?.stock_snapshot?.available_stock ?? product?.current_stock ?? 0);
+}
+
+function sellableUnits(product) {
+  const units = (product?.units || []).filter((u) => u && u.is_sellable !== false);
+  if (units.length) return units;
+  return product?.base_unit ? [product.base_unit] : [];
+}
+
+function unitPriceOf(product, unit, variant) {
+  return Number(variant?.selling_price ?? product?.bundle?.bundle_price ?? unit?.selling_price ?? product?.selling_price ?? product?.base_unit?.selling_price ?? 0);
+}
+
+function Page({ children }) { const theme = useTheme(); return <SafeAreaView edges={["top", "left", "right"]} style={{ flex: 1, backgroundColor: theme.page, paddingHorizontal: 16, paddingTop: 10 }}>{children}</SafeAreaView>; }
+function Card({ children, style }) { const theme = useTheme(); return <View style={[{ borderRadius: 16, borderWidth: 1, borderColor: theme.border, backgroundColor: theme.surface, padding: 13, marginBottom: 9 }, style]}>{children}</View>; }
+function Field({ label, value, onChangeText, placeholder, keyboardType = "default", multiline = false }) { const theme = useTheme(); return <View style={{ marginBottom: 10 }}><Text style={{ color: theme.textSoft, fontFamily: fontFamily.semibold, fontSize: 12, marginBottom: 5 }}>{label}</Text><TextInput value={value} onChangeText={onChangeText} placeholder={placeholder} placeholderTextColor={theme.muted} keyboardType={keyboardType} multiline={multiline} style={{ minHeight: multiline ? 72 : 42, textAlignVertical: multiline ? "top" : "center", borderRadius: 11, borderWidth: 1, borderColor: theme.border, backgroundColor: theme.field, paddingHorizontal: 11, paddingVertical: 8, color: theme.text, fontFamily: fontFamily.regular }} /></View>; }
+function Chips({ rows = [], value, onChange, labelOf = (item) => item?.name ?? "Unnamed", valueOf = (item) => String(item?.id ?? ""), theme, wrap = false }) {
+  const chipId = (item) => { try { const id = valueOf(item); return id == null || id === "" ? null : id; } catch { return null; } };
+  const options = (Array.isArray(rows) ? rows : []).filter((item) => item && typeof item === "object" && chipId(item) != null);
+  const content = options.map((item) => {
+    try {
+      const id = chipId(item);
+      if (id == null) return null;
+      const active = String(value ?? "") === String(id);
+      const label = labelOf(item);
+      const text = typeof label === "string" || typeof label === "number" ? String(label) : item.name || item.label || item.symbol || "Unnamed";
+      return <Pressable key={String(id)} onPress={() => onChange?.(id)} style={{ paddingHorizontal: 10, paddingVertical: 8, borderRadius: 18, borderWidth: 1, borderColor: active ? theme.primary : theme.border, backgroundColor: active ? theme.soft : theme.field, marginRight: 6, marginBottom: 6 }}><Text style={{ color: theme.text, fontFamily: fontFamily.medium, fontSize: 11 }}>{text}</Text></Pressable>;
+    } catch (e) {
+      console.log("Chips crash", e.message, JSON.stringify(item)?.slice(0, 300));
+      return null;
+    }
+  });
+  return wrap ? <View style={{ flexDirection: "row", flexWrap: "wrap", marginBottom: 4 }}>{content}</View> : <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 9 }}>{content}</ScrollView>;
+}
+function Sheet({ visible, title, close, children, tall }) { const theme = useTheme(); return <Modal visible={visible} transparent animationType="slide" onRequestClose={close}><View style={{ flex: 1, justifyContent: "flex-end", backgroundColor: "rgba(0,0,0,.62)" }}><View style={{ maxHeight: tall ? "96%" : "94%", padding: 16, borderTopLeftRadius: 22, borderTopRightRadius: 22, borderWidth: 1, borderColor: theme.border, backgroundColor: theme.surface }}><View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}><Text style={{ color: theme.text, fontFamily: fontFamily.bold, fontSize: 18, flex: 1 }}>{title}</Text><Pressable accessibilityLabel="Close" onPress={close} style={{ width: 36, height: 36, borderRadius: 12, borderWidth: 1, borderColor: theme.border, alignItems: "center", justifyContent: "center" }}><X size={17} color={theme.muted} /></Pressable></View><ScrollView keyboardShouldPersistTaps="handled">{children}</ScrollView></View></View></Modal>; }
+function SearchField({ value, onChangeText, placeholder = "Search" }) { const theme = useTheme(); return <View style={{ minHeight: 43, flexDirection: "row", alignItems: "center", gap: 8, borderRadius: 12, borderWidth: 1, borderColor: theme.border, backgroundColor: theme.field, paddingHorizontal: 11, marginBottom: 12 }}><Search size={17} color={theme.muted} /><TextInput value={value} onChangeText={onChangeText} placeholder={placeholder} placeholderTextColor={theme.muted} style={{ flex: 1, color: theme.text, fontFamily: fontFamily.regular }} /></View>; }
+
+function QtyInput({ quantity, onCommit, style }) {
+  const [text, setText] = useState(String(quantity));
+  useEffect(() => { setText(String(quantity)); }, [quantity]);
+  return <TextInput value={text} keyboardType="decimal-pad" style={style}
+    onChangeText={(next) => {
+      if (!/^\d*\.?\d*$/.test(next)) return;
+      setText(next);
+      if (Number(next) > 0) onCommit(next);
+    }}
+    onBlur={() => setText(String(quantity))} />;
+}
+
+export function PosScreen() {
+  const theme = useTheme();
+  const { token, user } = useAuth();
+  const { can } = usePermissions();
+  const cart = useCart();
+
+  const [products, setProducts] = useState([]);
+  const [branches, setBranches] = useState([]);
+  const [branchId, setBranchId] = useState(String(user?.staff?.branch_id ?? user?.branch?.id ?? ""));
+  const [workflows, setWorkflows] = useState([]);
+  const [workflowId, setWorkflowId] = useState("");
+  const [accounts, setAccounts] = useState([]);
+  const [customers, setCustomers] = useState([]);
+  const [customerSearch, setCustomerSearch] = useState("");
+  const debouncedSearch = useDebounce(customerSearch, 300);
+
+  const [search, setSearch] = useState("");
+  const [scannerOpen, setScannerOpen] = useState(false);
+  const debouncedProductSearch = useDebounce(search, 300);
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState("");
+
+  const [picker, setPicker] = useState(null); // { product, units, variants, unitId, variantId }
+  const [pickerBusy, setPickerBusy] = useState(false);
+  const [checkoutOpen, setCheckoutOpen] = useState(false);
+  const [customer, setCustomer] = useState(null);
+  const [discount, setDiscount] = useState("");
+  const [payments, setPayments] = useState([{ method: "cash", amount: "" }]);
+  const [payLater, setPayLater] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [checkoutError, setCheckoutError] = useState("");
+  const attempt = useRef({});
+
+  const rules = useMemo(() => ({ ...DEFAULT_RULES, ...(workflows.find((w) => wfKey(w) === String(workflowId))?.rules ?? workflows.find((w) => w.is_default)?.rules ?? {}) }), [workflows, workflowId]);
+  const workflow = workflows.find((w) => wfKey(w) === String(workflowId)) ?? workflows.find((w) => w.is_default) ?? workflows[0] ?? { id: null, name: "Standard", rules: DEFAULT_RULES };
+
+  const loadBranches = useCallback(async () => {
+    if (!can("branches.view")) return [];
+    try {
+      const raw = await apiService.getBranches(token);
+      console.log("branches raw", JSON.stringify(raw)?.slice(0, 500));
+      return branchOptions(raw, user);
+    } catch { return []; }
+  }, [token, can, user]);
+
+  const load = useCallback(async (pull = false) => {
+    if (pull) setRefreshing(true); else setLoading(true);
+    setError("");
+    try {
+      const [p, b] = await Promise.all([
+        apiService.getProducts(token, { status: "active", include_units: 1, per_page: 100, branch_id: branchId || undefined, search: debouncedProductSearch.trim() || undefined }),
+        loadBranches(),
+      ]);
+      setProducts(rowsOf(p, "products"));
+      setBranches(b);
+      setBranchId((current) => {
+        if (current && b.some((row) => String(row.id) === current)) return current;
+        const own = String(user?.staff?.branch_id ?? user?.branch?.id ?? "");
+        if (own && b.some((row) => String(row.id) === own)) return own;
+        return String(b[0]?.id ?? own ?? "");
+      });
+    } catch (e) {
+      setError(e.message || "Couldn't load products.");
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  }, [token, branchId, debouncedProductSearch, loadBranches, user]);
+
+  useFocusEffect(useCallback(() => { load(); }, [load]));
+
+  useEffect(() => {
+    if (!branchId) return;
+    let mounted = true;
+    apiService.getPosWorkflows(token, branchId).then((rows) => {
+      if (!mounted) return;
+      const list = rowsOf(rows);
+      setWorkflows(list);
+      setWorkflowId((current) => {
+        if (current && list.some((w) => wfKey(w) === current)) return current;
+        return wfKey(list.find((w) => w.is_default) ?? list[0]);
+      });
+    }).catch(() => { if (mounted) setWorkflows([]); });
+    return () => { mounted = false; };
+  }, [token, branchId]);
+
+  useEffect(() => {
+    apiService.getBankAccounts(token).then((response) => setAccounts(rowsOf(response).filter((a) => a.is_active !== false))).catch(() => {});
+  }, [token]);
+
+  useEffect(() => {
+    if (!checkoutOpen || rules.customer_mode === "hidden") { setCustomers([]); return; }
+    let mounted = true;
+    apiService.getCustomers(token, { search: debouncedSearch.trim() || undefined, per_page: 50 }).then((response) => { if (mounted) setCustomers(rowsOf(response, "customers")); }).catch(() => { if (mounted) setCustomers([]); });
+    return () => { mounted = false; };
+  }, [token, checkoutOpen, rules.customer_mode, debouncedSearch]);
+
+  const openPicker = async (product) => {
+    const units = sellableUnits(product);
+    if (!units.length) { setError(`${product.name} has no sellable unit.`); return; }
+    const state = { product, units, variants: [], unitId: String(units.find((u) => u.is_base)?.id ?? units[0].id), variantId: "" };
+    if (product.stock_mode === "from_variants") {
+      setPickerBusy(true);
+      try {
+        state.variants = rowsOf(await apiService.getVariants(token, product.id, branchId || undefined));
+        state.variantId = String(state.variants[0]?.id ?? "");
+      } catch (e) {
+        setPickerBusy(false);
+        setError(e.message || "Variants could not be loaded.");
+        return;
+      }
+      setPickerBusy(false);
+    }
+    setPicker(state);
+  };
+
+  const handleScan = async (barcode) => {
+    setScannerOpen(false);
+    if (!branchId) { setError("Choose a branch before scanning a product."); return; }
+    setError("");
+    try {
+      const data = await apiService.lookupBarcode(token, barcode, branchId || undefined);
+      if (!data?.found || !data.product) { setError(`No product matches barcode ${barcode}.`); return; }
+      const product = data.product;
+      if (data.variant_id && product.stock_mode === "from_variants") {
+        const variants = rowsOf(await apiService.getVariants(token, product.id, branchId || undefined));
+        const variant = variants.find((v) => String(v.id) === String(data.variant_id));
+        const units = sellableUnits(product);
+        const unit = units.find((u) => u.is_base) ?? units[0];
+        if (variant && unit) { cart.add(product, unit, variant); return; }
+      }
+      openPicker(product);
+    } catch (e) {
+      setError(e.message || "Couldn't look up that barcode.");
+    }
+  };
+
+  const confirmPicker = () => {
+    if (!picker) return;
+    const unit = picker.units.find((u) => String(u.id) === picker.unitId) ?? picker.units[0];
+    const variant = picker.variants.find((v) => String(v.id) === picker.variantId) ?? null;
+    if (picker.product.stock_mode === "from_variants" && picker.variants.length && !variant) {
+      setError("Choose a variant before adding this product.");
+      return;
+    }
+    cart.add(picker.product, unit, variant);
+    setPicker(null);
+    setError("");
+  };
+
+  const payOptions = useMemo(() => {
+    const branchAccounts = accounts.filter((a) => !a.branch_id || !branchId || String(a.branch_id) === String(branchId));
+    const options = [
+      { id: "cash", value: "cash", label: "Cash", method: "cash", account: null },
+      ...branchAccounts.map((a) => ({ id: `a:${a.id}`, value: `a:${a.id}`, label: `${a.bank_name || "Account"} · ${a.number_masked || a.account_name || ""}`.trim(), method: a.account_type === "mobile_wallet" ? "mobile_wallet" : "bank_transfer", account: a })),
+      ...(branchAccounts.length ? [] : [
+        { id: "bank_transfer", value: "bank_transfer", label: methodLabel.bank_transfer, method: "bank_transfer", account: null },
+        { id: "mobile_wallet", value: "mobile_wallet", label: methodLabel.mobile_wallet, method: "mobile_wallet", account: null },
+      ]),
+      { id: "card", value: "card", label: "Card", method: "card", account: null },
+    ];
+    return options.filter((o) => rules.allowed_payment_methods.includes(o.method));
+  }, [accounts, branchId, rules.allowed_payment_methods]);
+
+  const openCheckout = () => {
+    setCheckoutError("");
+    setCustomer(null);
+    setCustomerSearch("");
+    setDiscount("");
+    setPayLater(false);
+    setPayments([{ method: payOptions[0]?.value ?? "cash", amount: "" }]);
+    setCheckoutOpen(true);
+  };
+
+  const discountValue = Math.max(0, num(discount));
+  const total = Math.max(0, Math.round((cart.subtotal - discountValue) * 100) / 100);
+  const isSinglePayment = payments.length === 1;
+  const effAmount = (p) => (isSinglePayment && p.amount === "" && !payLater ? total : num(p.amount));
+  const paid = Math.round(payments.reduce((sum, p) => sum + effAmount(p), 0) * 100) / 100;
+  const cashPaid = Math.round(payments.filter((p) => p.method === "cash").reduce((sum, p) => sum + effAmount(p), 0) * 100) / 100;
+  const remaining = Math.max(0, Math.round((total - paid) * 100) / 100);
+  const change = Math.max(0, Math.round((paid - total) * 100) / 100);
+  const canCredit = Boolean(customer) && (rules.allow_credit || rules.allow_partial);
+  const shortfallOk = remaining > 0 && canCredit && (paid > 0 ? (rules.allow_partial || rules.allow_credit) : rules.allow_credit);
+  const customerOk = rules.customer_mode !== "required" || Boolean(customer);
+  const paymentsValid = total > 0 && (remaining === 0 || shortfallOk || payLater) && change <= cashPaid && (payLater || payments.every((p) => effAmount(p) > 0));
+  const blockReason = !cart.lines.length ? "Add a product to start a sale."
+    : !branchId ? "Choose a branch before completing a sale."
+    : payLater && !customer ? "Select a customer to charge the balance to their account."
+    : !customerOk ? "This sales flow requires a customer."
+    : remaining > 0 && !shortfallOk && !payLater ? `Payment is short by ${money(remaining)}.`
+    : change > cashPaid ? "Change can only be given from cash."
+    : !paymentsValid ? "Enter an amount for each payment."
+    : null;
+
+  const updatePayment = (index, patch) => setPayments((rows) => rows.map((row, i) => i === index ? { ...row, ...patch } : row));
+  const addPayment = () => {
+    const used = new Set(payments.map((p) => p.method));
+    const next = payOptions.find((o) => !used.has(o.value));
+    if (next) setPayments((rows) => [...rows, { method: next.value, amount: "" }]);
+  };
+  const removePayment = (index) => setPayments((rows) => { const next = rows.filter((_, i) => i !== index); return next.length ? next : rows; });
+
+  const completeSale = async () => {
+    if (blockReason || submitting) { if (blockReason) setCheckoutError(blockReason); return; }
+    setSubmitting(true);
+    setCheckoutError("");
+    const payload = {
+      branch_id: Number(branchId) || undefined,
+      workflow_id: workflow?.id ?? null,
+      customer_id: customer?.id ?? null,
+      discount_amount: discountValue || 0,
+      items: cart.lines.map((line) => ({
+        product_id: line.product.id,
+        unit_id: line.unit.id,
+        variant_id: line.variant?.id ?? null,
+        quantity: line.quantity,
+        requested_price: line.requestedPrice === "" || line.requestedPrice == null ? null : num(line.requestedPrice),
+      })),
+      payments: payLater ? [] : payments.map((p) => {
+        const option = payOptions.find((o) => o.value === p.method) ?? payOptions[0];
+        return { method: option?.method ?? "cash", bank_account_id: option?.account?.id ?? null, amount: Math.round(effAmount(p) * 100) / 100 };
+      }).filter((p) => p.amount > 0),
+    };
+    const body = JSON.stringify(payload);
+    if (attempt.current.body !== body) attempt.current = { body, key: uuid() };
+    payload.idempotency_key = attempt.current.key;
+    try {
+      const sale = await apiService.completeSale(token, payload);
+      attempt.current = {};
+      cart.clear();
+      setCheckoutOpen(false);
+      Alert.alert("Sale complete", `Sale #${sale?.id ?? ""} · Total ${money(sale?.total_amount ?? total)}${change > 0 ? ` · Change ${money(change)}` : ""}`);
+    } catch (e) {
+      const first = e.errors ? Object.values(e.errors).flat()[0] : null;
+      setCheckoutError(first || e.message || "The sale could not be completed.");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const pickerUnit = picker?.units.find((u) => String(u.id) === picker.unitId);
+  const pickerVariant = picker?.variants.find((v) => String(v.id) === picker.variantId) ?? null;
+
+  return <Page>
+    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 12 }}>
+      <View style={{ flex: 1 }}><Text style={{ color: theme.text, fontFamily: fontFamily.extraBold, fontSize: 22 }}>Point of sale</Text>{workflow?.name ? <Text style={{ color: theme.muted, fontFamily: fontFamily.regular, fontSize: 12, marginTop: 2 }}>{workflow.name}{branchId ? "" : ""}</Text> : null}</View>
+      {cart.lines.length ? <Pressable onPress={() => cart.clear()} style={{ paddingHorizontal: 10, paddingVertical: 7, borderRadius: 10, borderWidth: 1, borderColor: theme.border }}><Text style={{ color: theme.coral, fontFamily: fontFamily.semibold, fontSize: 12 }}>Clear</Text></Pressable> : null}
+    </View>
+
+    {branches.length > 1 ? <View style={{ marginBottom: 10 }}><Chips rows={branches} value={branchId} onChange={setBranchId} labelOf={(b) => b.name} theme={theme} /></View> : null}
+    {workflows.length > 1 ? <View style={{ marginBottom: 10 }}><Chips rows={workflows} value={workflowId} onChange={setWorkflowId} labelOf={(w) => w.name} valueOf={(w) => String(w.id ?? "standard")} theme={theme} /></View> : null}
+
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+      <View style={{ flex: 1 }}><SearchPill value={search} onChangeText={setSearch} placeholder="Search products or SKU" /></View>
+      <Pressable accessibilityRole="button" accessibilityLabel="Scan barcode" onPress={() => setScannerOpen(true)} style={{ width: 46, height: 46, borderRadius: 12, backgroundColor: theme.primary, alignItems: "center", justifyContent: "center" }}>
+        <Camera size={20} color={theme.onPrimary} />
+      </Pressable>
+    </View>
+    {!!error && <Card style={{ backgroundColor: `${theme.coral}12`, borderColor: `${theme.coral}55`, padding: 11, marginBottom: 10 }}><Text style={{ color: theme.coral, fontFamily: fontFamily.medium, fontSize: 12 }}>{error}</Text></Card>}
+
+    {loading ? <ActivityIndicator color={theme.primary} style={{ marginTop: 30 }} /> : <ScrollView contentContainerStyle={{ paddingBottom: 110 }} refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => load(true)} tintColor={theme.primary} />}>
+      {products.length ? products.map((product) => {
+        const units = sellableUnits(product);
+        const price = units.length ? unitPriceOf(product, units.find((u) => u.is_base) ?? units[0], null) : 0;
+        const stock = product.stock_mode === "from_variants" ? null : availableStock(product, null);
+        return <Row key={product.id} image={product.image_url} initial={product.name} title={product.name}
+          sub={money(price)} meta={product.sku || "No SKU"} onPress={() => openPicker(product)}
+          tag={stock === null ? "Options" : !Number.isFinite(stock) ? "Available" : stock <= 0 ? "Out" : `${qty(stock)} left`}
+          tone={stock !== null && stock <= 0 ? theme.coral : theme.primaryDark} />;
+      }) : <Card><Text style={{ color: theme.muted, fontFamily: fontFamily.regular, textAlign: "center", paddingVertical: 16 }}>{debouncedProductSearch ? "No products match that search." : "No products to sell yet."}</Text></Card>}
+    </ScrollView>}
+
+    {cart.lines.length ? <View style={{ position: "absolute", left: 14, right: 14, bottom: 10, borderRadius: 17, borderWidth: 1, borderColor: theme.border, backgroundColor: theme.surface, paddingHorizontal: 14, paddingVertical: 11, flexDirection: "row", alignItems: "center", gap: 10 }}>
+      <View style={{ width: 38, height: 38, borderRadius: 12, backgroundColor: theme.soft, alignItems: "center", justifyContent: "center" }}><ShoppingCart size={18} color={theme.primaryDark} /></View>
+      <View style={{ flex: 1 }}><Text style={{ color: theme.text, fontFamily: fontFamily.bold, fontSize: 13 }}>{cart.lines.length} item{cart.lines.length > 1 ? "s" : ""}</Text><Text style={{ color: theme.muted, fontFamily: fontFamily.regular, fontSize: 11, marginTop: 1 }}>{money(total)}</Text></View>
+      <Pressable onPress={openCheckout} style={{ minHeight: 42, paddingHorizontal: 18, borderRadius: 13, backgroundColor: theme.primaryDark, alignItems: "center", justifyContent: "center" }}><Text style={{ color: "#fff", fontFamily: fontFamily.bold, fontSize: 13 }}>Charge</Text></Pressable>
+    </View> : null}
+
+    <Sheet visible={Boolean(picker)} title={picker?.product?.name || "Choose options"} close={() => setPicker(null)}>
+      {pickerBusy ? <ActivityIndicator color={theme.primary} style={{ marginVertical: 20 }} /> : picker ? <View>
+        {picker.variants.length ? <View style={{ marginBottom: 10 }}><Text style={{ color: theme.textSoft, fontFamily: fontFamily.semibold, fontSize: 12, marginBottom: 6 }}>Variant</Text><Chips rows={picker.variants} value={picker.variantId} onChange={(v) => setPicker((p) => ({ ...p, variantId: v }))} labelOf={variantLabel} theme={theme} /></View> : null}
+        {picker.units.length > 1 ? <View style={{ marginBottom: 10 }}><Text style={{ color: theme.textSoft, fontFamily: fontFamily.semibold, fontSize: 12, marginBottom: 6 }}>Unit</Text><Chips rows={picker.units} value={picker.unitId} onChange={(u) => setPicker((p) => ({ ...p, unitId: u }))} labelOf={(u) => `${u.unit?.name || u.unit?.symbol || "Unit"}${u.is_base ? "" : ` · ×${qty(u.conversion_factor)}`}`} theme={theme} /></View> : null}
+        {pickerUnit ? <Text style={{ color: theme.muted, fontFamily: fontFamily.regular, fontSize: 12, marginBottom: 12 }}>{pickerVariant ? `${variantLabel(pickerVariant)} · ` : ""}{money(unitPriceOf(picker.product, pickerUnit, pickerVariant))} each{Number.isFinite(availableStock(picker.product, pickerVariant)) ? ` · ${qty(availableStock(picker.product, pickerVariant))} available` : ""}</Text> : null}
+        <Pressable onPress={confirmPicker} style={{ minHeight: 46, borderRadius: 13, backgroundColor: theme.primaryDark, alignItems: "center", justifyContent: "center" }}><Text style={{ color: "#fff", fontFamily: fontFamily.bold }}>Add to sale</Text></Pressable>
+      </View> : null}
+    </Sheet>
+
+    <Sheet visible={checkoutOpen} tall title={`Checkout · ${cart.lines.length} item${cart.lines.length === 1 ? "" : "s"}`} close={() => setCheckoutOpen(false)}>
+      {cart.lines.map((line) => <Card key={line.key} style={{ padding: 11 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <View style={{ flex: 1 }}><Text style={{ color: theme.text, fontFamily: fontFamily.semibold, fontSize: 13 }} numberOfLines={1}>{line.product.name}</Text><Text style={{ color: theme.muted, fontFamily: fontFamily.regular, fontSize: 11, marginTop: 2 }}>{line.variant ? `${variantLabel(line.variant)} · ` : ""}{line.unit?.unit?.name || line.unit?.unit?.symbol || "Unit"} · {money(linePrice(line))}</Text></View>
+          <Pressable accessibilityLabel={`Remove ${line.product.name}`} onPress={() => cart.setQuantity(line.key, 0)} style={{ width: 32, height: 32, borderRadius: 10, borderWidth: 1, borderColor: `${theme.coral}55`, alignItems: "center", justifyContent: "center" }}><Trash2 size={14} color={theme.coral} /></Pressable>
+        </View>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginTop: 9 }}>
+          <Pressable onPress={() => cart.setQuantity(line.key, line.quantity - 1)} style={{ width: 34, height: 34, borderRadius: 10, borderWidth: 1, borderColor: theme.border, alignItems: "center", justifyContent: "center" }}><Minus size={15} color={theme.text} /></Pressable>
+          <QtyInput quantity={line.quantity} onCommit={(v) => cart.setQuantity(line.key, v)} style={{ flex: 1, minHeight: 38, borderRadius: 10, borderWidth: 1, borderColor: theme.border, backgroundColor: theme.field, textAlign: "center", color: theme.text, fontFamily: fontFamily.semibold }} />
+          <Pressable onPress={() => cart.setQuantity(line.key, line.quantity + 1)} style={{ width: 34, height: 34, borderRadius: 10, borderWidth: 1, borderColor: theme.border, alignItems: "center", justifyContent: "center" }}><Plus size={15} color={theme.text} /></Pressable>
+          <Text style={{ color: theme.text, fontFamily: fontFamily.bold, fontSize: 13, minWidth: 74, textAlign: "right" }}>{money(linePrice(line) * line.quantity)}</Text>
+        </View>
+        {sellableUnits(line.product).length > 1 ? <View style={{ marginTop: 8 }}><Chips rows={sellableUnits(line.product)} value={line.unit?.id} onChange={(u) => cart.setUnit(line.key, sellableUnits(line.product).find((x) => String(x.id) === String(u)))} labelOf={(u) => `${u.unit?.name || u.unit?.symbol || "Unit"}${u.is_base ? "" : ` · ×${qty(u.conversion_factor)}`}`} theme={theme} /></View> : null}
+        <Field label="Unit price (optional override)" value={line.requestedPrice ?? ""} onChangeText={(v) => cart.setRequestedPrice(line.key, v)} keyboardType="decimal-pad" placeholder={String(linePrice(line))} />
+      </Card>)}
+
+      {rules.allow_discount ? <Card><Field label="Discount amount" value={discount} onChangeText={setDiscount} keyboardType="decimal-pad" placeholder="0" />{rules.max_discount_percent != null ? <Text style={{ color: theme.muted, fontFamily: fontFamily.regular, fontSize: 11, marginTop: -4, marginBottom: 8 }}>Max {rules.max_discount_percent}% in this sales flow.</Text> : null}</Card> : null}
+
+      {rules.customer_mode !== "hidden" ? <Card>
+        <Text style={{ color: theme.textSoft, fontFamily: fontFamily.semibold, fontSize: 12, marginBottom: 7 }}>{customer ? "Customer" : "Customer (optional)"}</Text>
+        {customer ? <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginBottom: 8 }}><UserRound size={16} color={theme.primaryDark} /><Text style={{ color: theme.text, fontFamily: fontFamily.semibold, flex: 1 }}>{customer.name}</Text><Pressable onPress={() => { setCustomer(null); setPayLater(false); }}><X size={16} color={theme.muted} /></Pressable></View> : <View>
+          <SearchField value={customerSearch} onChangeText={setCustomerSearch} placeholder="Search customers" />
+          {customers.slice(0, 8).map((c) => <Pressable key={c.id} onPress={() => setCustomer(c)} style={{ paddingVertical: 8, borderTopWidth: 1, borderTopColor: theme.border }}><Text style={{ color: theme.text, fontFamily: fontFamily.medium, fontSize: 13 }}>{c.name}</Text><Text style={{ color: theme.muted, fontFamily: fontFamily.regular, fontSize: 11 }}>{[c.phone, c.email].filter(Boolean).join(" · ")}</Text></Pressable>)}
+        </View>}
+      </Card> : null}
+
+      {(rules.allow_credit || rules.allow_partial) && rules.customer_mode !== "hidden" ? <Card style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+        <View style={{ flex: 1 }}><Text style={{ color: theme.text, fontFamily: fontFamily.semibold, fontSize: 13 }}>Pay later</Text><Text style={{ color: theme.muted, fontFamily: fontFamily.regular, fontSize: 11, marginTop: 2 }}>Leave a balance on the customer's account.</Text></View>
+        <Pressable onPress={() => { if (customer || !payLater) setPayLater((v) => !v); }} style={{ width: 46, height: 27, borderRadius: 14, backgroundColor: payLater ? theme.primary : theme.border, justifyContent: "center", paddingHorizontal: 3 }}><View style={{ width: 21, height: 21, borderRadius: 11, backgroundColor: "#fff", alignSelf: payLater ? "flex-end" : "flex-start" }} /></Pressable>
+      </Card> : null}
+
+      {!payLater ? <Card>
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}><Text style={{ color: theme.text, fontFamily: fontFamily.bold, fontSize: 14 }}>Payments</Text>{payments.length < payOptions.length ? <Pressable onPress={addPayment}><Text style={{ color: theme.primaryDark, fontFamily: fontFamily.semibold, fontSize: 12 }}>+ Add payment</Text></Pressable> : null}</View>
+        {payments.map((p, index) => <View key={index} style={{ borderTopWidth: index ? 1 : 0, borderTopColor: theme.border, paddingTop: index ? 9 : 0, marginBottom: 9 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <View style={{ flex: 1 }}><Chips rows={payOptions} value={p.method} onChange={(method) => updatePayment(index, { method, ...(payments.length === 1 && method !== "cash" ? { amount: "" } : {}) })} labelOf={(o) => o.label} valueOf={(o) => o.value} theme={theme} wrap /></View>
+            {payments.length > 1 ? <Pressable onPress={() => removePayment(index)} style={{ width: 32, height: 32, borderRadius: 10, borderWidth: 1, borderColor: `${theme.coral}55`, alignItems: "center", justifyContent: "center" }}><X size={14} color={theme.coral} /></Pressable> : null}
+          </View>
+          <TextInput value={p.amount} onChangeText={(v) => updatePayment(index, { amount: v })} placeholder={payments.length === 1 ? `Exact ${money(total)}` : "Amount"} placeholderTextColor={theme.muted} keyboardType="decimal-pad" style={{ minHeight: 40, borderRadius: 11, borderWidth: 1, borderColor: theme.border, backgroundColor: theme.field, paddingHorizontal: 11, color: theme.text, fontFamily: fontFamily.medium }} />
+        </View>)}
+      </Card> : null}
+
+      <Card>
+        <View style={{ flexDirection: "row", justifyContent: "space-between", paddingVertical: 4 }}><Text style={{ color: theme.muted, fontFamily: fontFamily.regular, fontSize: 13 }}>Subtotal</Text><Text style={{ color: theme.text, fontFamily: fontFamily.semibold, fontSize: 13 }}>{money(cart.subtotal)}</Text></View>
+        {discountValue > 0 ? <View style={{ flexDirection: "row", justifyContent: "space-between", paddingVertical: 4 }}><Text style={{ color: theme.muted, fontFamily: fontFamily.regular, fontSize: 13 }}>Discount</Text><Text style={{ color: theme.coral, fontFamily: fontFamily.semibold, fontSize: 13 }}>− {money(discountValue)}</Text></View> : null}
+        <View style={{ flexDirection: "row", justifyContent: "space-between", paddingVertical: 4, borderTopWidth: 1, borderTopColor: theme.border, marginTop: 4 }}><Text style={{ color: theme.text, fontFamily: fontFamily.bold, fontSize: 15 }}>Total</Text><Text style={{ color: theme.primaryDark, fontFamily: fontFamily.extraBold, fontSize: 17 }}>{money(total)}</Text></View>
+        {!payLater ? <>
+          <View style={{ flexDirection: "row", justifyContent: "space-between", paddingVertical: 4 }}><Text style={{ color: theme.muted, fontFamily: fontFamily.regular, fontSize: 13 }}>Paid</Text><Text style={{ color: theme.text, fontFamily: fontFamily.semibold, fontSize: 13 }}>{money(paid)}</Text></View>
+          {remaining > 0 ? <View style={{ flexDirection: "row", justifyContent: "space-between", paddingVertical: 4 }}><Text style={{ color: theme.coral, fontFamily: fontFamily.medium, fontSize: 13 }}>Due</Text><Text style={{ color: theme.coral, fontFamily: fontFamily.bold, fontSize: 13 }}>{money(remaining)}</Text></View> : null}
+          {change > 0 ? <View style={{ flexDirection: "row", justifyContent: "space-between", paddingVertical: 4 }}><Text style={{ color: theme.primaryDark, fontFamily: fontFamily.medium, fontSize: 13 }}>Change</Text><Text style={{ color: theme.primaryDark, fontFamily: fontFamily.bold, fontSize: 15 }}>{money(change)}</Text></View> : null}
+        </> : <View style={{ flexDirection: "row", justifyContent: "space-between", paddingVertical: 4 }}><Text style={{ color: theme.coral, fontFamily: fontFamily.medium, fontSize: 13 }}>Due (customer account)</Text><Text style={{ color: theme.coral, fontFamily: fontFamily.bold, fontSize: 13 }}>{money(total)}</Text></View>}
+      </Card>
+
+      {!!checkoutError && <Text accessibilityRole="alert" style={{ color: theme.coral, fontFamily: fontFamily.medium, fontSize: 12, marginBottom: 8 }}>{checkoutError}</Text>}
+      <Pressable disabled={submitting || Boolean(blockReason)} onPress={completeSale} style={{ minHeight: 50, borderRadius: 14, backgroundColor: theme.primaryDark, alignItems: "center", justifyContent: "center", opacity: submitting || blockReason ? 0.55 : 1, marginBottom: 8 }}><Text style={{ color: "#fff", fontFamily: fontFamily.bold, fontSize: 15 }}>{submitting ? "Completing…" : payLater ? `Charge ${money(total)} to account` : `Complete sale · ${money(total)}`}</Text></Pressable>
+      {blockReason && !checkoutError ? <Text style={{ color: theme.muted, fontFamily: fontFamily.regular, fontSize: 11, textAlign: "center", marginBottom: 6 }}>{blockReason}</Text> : null}
+    </Sheet>
+    <BarcodeScanner visible={scannerOpen} onClose={() => setScannerOpen(false)} onScan={handleScan} />
+  </Page>;
+}
+
+
+============================================================
+MOBILE — barcode scanner sheet
+FILE: solvera-retail-mobile/src/features/common/BarcodeScanner.js
+============================================================
+import { useEffect, useRef, useState } from "react";
+import { Modal, Pressable, Text, View } from "react-native";
+import { CameraView, useCameraPermissions } from "expo-camera";
+import { Camera, X } from "lucide-react-native";
+import { fontFamily, useTheme } from "../../theme";
+
+const BARCODE_TYPES = ["ean13", "ean8", "upc_a", "upc_e", "code128", "code39", "qr"];
+
+export default function BarcodeScanner({ visible, onClose, onScan }) {
+  const theme = useTheme();
+  const [permission, requestPermission] = useCameraPermissions();
+  const [scanned, setScanned] = useState(null);
+  const handled = useRef(false);
+
+  useEffect(() => {
+    if (!visible) return;
+    handled.current = false;
+    setScanned(null);
+    if (permission && !permission.granted) requestPermission().catch(() => {});
+  }, [visible, permission]);
+
+  const handleScanned = ({ data }) => {
+    if (handled.current || !data) return;
+    handled.current = true;
+    setScanned(data);
+    onScan?.(data);
+  };
+
+  const scanAgain = () => { handled.current = false; setScanned(null); };
+
+  return <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
+    <View style={{ flex: 1, backgroundColor: "rgba(0,0,0,.72)", alignItems: "center", justifyContent: "center", padding: 20 }}>
+      <View style={{ width: "100%", maxWidth: 420, backgroundColor: theme.surface, borderRadius: 18, borderWidth: 1, borderColor: theme.border, padding: 16 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 12 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <Camera size={19} color={theme.primaryDark} />
+            <Text style={{ color: theme.text, fontFamily: fontFamily.bold, fontSize: 16 }}>Scan barcode</Text>
+          </View>
+          <Pressable accessibilityLabel="Close scanner" onPress={onClose} style={{ width: 34, height: 34, borderRadius: 10, borderWidth: 1, borderColor: theme.border, alignItems: "center", justifyContent: "center" }}>
+            <X size={16} color={theme.muted} />
+          </Pressable>
+        </View>
+
+        <View style={{ height: 300, borderRadius: 14, overflow: "hidden", backgroundColor: theme.page, alignItems: "center", justifyContent: "center" }}>
+          {permission === null ? <Text style={{ color: theme.muted, fontFamily: fontFamily.medium, fontSize: 13 }}>Requesting camera…</Text>
+            : !permission.granted ? <View style={{ alignItems: "center", padding: 20 }}>
+              <Text style={{ color: theme.coral, fontFamily: fontFamily.semibold, fontSize: 13, textAlign: "center" }}>Camera access is needed to scan barcodes.</Text>
+              <Pressable onPress={() => requestPermission().catch(() => {})} style={{ marginTop: 12, paddingHorizontal: 16, paddingVertical: 10, borderRadius: 10, backgroundColor: theme.primary }}>
+                <Text style={{ color: theme.onPrimary, fontFamily: fontFamily.bold, fontSize: 12 }}>Allow camera</Text>
+              </Pressable>
+            </View>
+            : scanned ? <View style={{ alignItems: "center", padding: 18 }}>
+              <Text style={{ color: theme.text, fontFamily: fontFamily.semibold, fontSize: 13 }}>Barcode detected</Text>
+              <Text style={{ color: theme.primaryDark, fontFamily: fontFamily.bold, fontSize: 16, marginTop: 6 }}>{scanned}</Text>
+              <View style={{ flexDirection: "row", gap: 8, marginTop: 14 }}>
+                <Pressable onPress={scanAgain} style={{ paddingHorizontal: 14, paddingVertical: 9, borderRadius: 10, borderWidth: 1, borderColor: theme.border }}>
+                  <Text style={{ color: theme.text, fontFamily: fontFamily.semibold, fontSize: 12 }}>Scan again</Text>
+                </Pressable>
+                <Pressable onPress={onClose} style={{ paddingHorizontal: 14, paddingVertical: 9, borderRadius: 10, backgroundColor: theme.primary }}>
+                  <Text style={{ color: theme.onPrimary, fontFamily: fontFamily.bold, fontSize: 12 }}>Done</Text>
+                </Pressable>
+              </View>
+            </View>
+            : <CameraView style={{ flex: 1, width: "100%" }} facing="back"
+              barcodeScannerSettings={{ barcodeTypes: BARCODE_TYPES }}
+              onBarcodeScanned={handleScanned} />}
+        </View>
+
+        <Text style={{ color: theme.muted, fontFamily: fontFamily.regular, fontSize: 11, textAlign: "center", marginTop: 10 }}>
+          {scanned ? "Check the message above the product list for the result." : "Point the camera at a product barcode"}
+        </Text>
+      </View>
+    </View>
+  </Modal>;
+}
+
+
+============================================================
+NOTES
+- Web PosPage.jsx is the full POS: product search, barcode scan, cart, customer select,
+  sales-workflow rules (customer mode, discounts, payment methods, credit/partial),
+  split payments, cash quick-amounts, offline queue fallback, checkout via POST /pos/sales.
+- Mobile PosScreen.js mirrors it: SearchPill + BarcodeScanner sheet, unit/variant picker,
+  cart, checkout; uses apiService.completeSale -> POST /api/v1/pos/sales.
+- Mobile has no offline queue yet; web queues sales in IndexedDB when offline.

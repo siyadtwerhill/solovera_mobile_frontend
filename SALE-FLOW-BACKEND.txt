@@ -1,0 +1,1557 @@
+SALE FLOW — BACKEND CODE (ShopHelper Laravel)
+Generated 2026-12-14
+
+=== ROUTES (routes/api.php excerpts) ===
+// Pricing (POS)
+Route::middleware('can.perm:sales.pos.view|sales.pos.create')->post('pos/price-quote', [PriceQuoteController::class, 'store']);
+Route::middleware('can.perm:sales.pos.view|sales.pos.create')->get('pos/workflows', [SalesWorkflowController::class, 'active']);
+
+// Barcode lookup
+Route::middleware('can.perm:products.view')->post('/products/lookup-barcode', [ProductController::class, 'lookupByBarcode']);
+
+// POS sale creation
+Route::middleware('can.perm:sales.pos.create')->post('pos/sales', [PosSaleController::class, 'store']);
+
+// Sales list / detail / void
+Route::middleware('can.perm:sales.view')->group(function () {
+    Route::get('sales/overview', [SalesController::class, 'overview']);
+    Route::get('sales', [SalesController::class, 'index']);
+    Route::get('sales/{sale}', [SalesController::class, 'show']);
+});
+Route::middleware('can.perm:sales.refunds.create')->post('sales/{sale}/void', [SalesController::class, 'void']);
+
+// Admin: sales workflow management (owner)
+Route::get('sales-workflows', [SalesWorkflowController::class, 'index']);
+Route::post('sales-workflows', [SalesWorkflowController::class, 'store']);
+Route::put('sales-workflows/{workflow}', [SalesWorkflowController::class, 'update']);
+Route::delete('sales-workflows/{workflow}', [SalesWorkflowController::class, 'destroy']);
+
+
+============================================================
+FILE: app/Http/Controllers/Api/PosSaleController.php
+============================================================
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Models\BankAccount;
+use App\Models\Product;
+use App\Models\Sale;
+use App\Services\SaleItemService;
+use App\Services\ProductStockService;
+use App\Services\PricingService;
+use App\Services\ReceiptIssuer;
+use App\Services\SalesWorkflowService;
+use App\Exceptions\MinimumMarginViolationException;
+use App\Exceptions\PriceBelowMinimumException;
+use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+
+class PosSaleController extends Controller
+{
+    public function __construct(
+        private SaleItemService $saleItems,
+        private ProductStockService $stock,
+        private PricingService $pricing,
+        private ReceiptIssuer $receiptIssuer,
+        private \App\Services\CashRegisterService $cashRegisterService,
+        private SalesWorkflowService $workflows,
+        private \App\Services\CustomerLedgerService $ledger,
+    ) {
+    }
+
+    public function store(Request $request)
+    {
+        $shop = $request->user()->shopOwner ?? $request->user()->staff?->shopOwner;
+        abort_unless($shop, 403);
+
+        $requestIdentity = $request->validate([
+            'idempotency_key' => 'nullable|uuid',
+            'branch_id' => 'nullable|integer',
+        ]);
+        $user = $request->user();
+        $branchId = $this->stock->resolveBranchId(
+            $request,
+            (int) $shop->id,
+            required: true,
+            requestedBranchId: isset($requestIdentity['branch_id']) ? (int) $requestIdentity['branch_id'] : null,
+        );
+        $idempotencyKey = $requestIdentity['idempotency_key'] ?? null;
+        $requestHash = null;
+        if ($idempotencyKey) {
+            $requestPayload = $request->except('idempotency_key');
+            $requestPayload['branch_id'] = $branchId;
+            $requestHash = hash('sha256', json_encode($this->canonicalize($requestPayload), JSON_THROW_ON_ERROR));
+            $existing = Sale::where('shop_owner_id', $shop->id)->where('idempotency_key', $idempotencyKey)->first();
+            if ($existing) {
+                return $this->idempotentResponse($existing, $requestHash);
+            }
+        }
+
+        $data = $request->validate([
+            'items'              => 'required|array|min:1',
+            'items.*.product_id' => 'required|exists:products,id',
+            'items.*.unit_id'    => 'required|exists:product_units,id',
+            'items.*.quantity'   => 'required|numeric|min:0.0001',
+            'items.*.requested_price' => 'nullable|decimal:0,2|min:0',
+            'items.*.variant_id' => 'nullable|integer',
+            'discount_amount'    => 'nullable|numeric|min:0',
+            'branch_id'          => 'nullable|integer',
+            'payments'           => 'present|array',   // empty only for credit; enforced by the workflow
+            'payments.*.method'  => 'required|in:cash,card,mobile_wallet,bank_transfer',
+            'payments.*.bank_account_id' => ['nullable', 'integer',
+                Rule::exists('bank_accounts', 'id')->where('shop_owner_id', $shop->id)->where('is_active', true)],
+            'payments.*.amount'  => 'required|numeric|gt:0',
+            'workflow_id'        => 'nullable|integer',
+            'customer_id'        => ['nullable', 'integer',
+                Rule::exists('customers', 'id')->where('shop_owner_id', $shop->id)],
+            'idempotency_key'    => 'nullable|uuid',
+        ]);
+
+        unset($data['idempotency_key']);
+
+        // Wholesale tiers apply to the total quantity of a product/unit across
+        // the sale, including when the cashier selected multiple variants.
+        $pricingQuantities = [];
+        foreach ($data['items'] as $item) {
+            $key = $item['product_id'].':'.$item['unit_id'];
+            $pricingQuantities[$key] = bcadd($pricingQuantities[$key] ?? '0.0000', (string) $item['quantity'], 4);
+        }
+
+        $workflow = $this->workflows->resolve((int) $shop->id, $branchId, isset($data['workflow_id']) ? (int) $data['workflow_id'] : null);
+
+        $accounts = BankAccount::where('shop_owner_id', $shop->id)
+            ->whereIn('id', collect($data['payments'])->pluck('bank_account_id')->filter()->unique())
+            ->get()->keyBy('id');
+
+        $payments = collect($data['payments'])->map(function ($p) use ($accounts, $branchId) {
+            $acct = ! empty($p['bank_account_id']) ? $accounts->get($p['bank_account_id']) : null;
+            if ($acct) {
+                if ($acct->branch_id && (int) $acct->branch_id !== (int) $branchId) {
+                    throw ValidationException::withMessages(['payments' => ["{$acct->bank_name} is not available at this branch."]]);
+                }
+                $p['method'] = $acct->paymentMethod();
+                $p['bank_account_id'] = $acct->id;
+            } else {
+                $p['bank_account_id'] = null;
+            }
+            return $p;
+            });
+
+        try {
+            $sale = DB::transaction(function () use ($data, $shop, $request, $branchId, $pricingQuantities, $payments, $accounts, $workflow, $idempotencyKey, $requestHash) {
+            $sale = Sale::create([
+                'shop_owner_id'   => $shop->id,
+                'branch_id'       => $branchId,
+                'total_discount'  => $data['discount_amount'] ?? 0,
+                'subtotal'        => 0,
+                'total_amount'    => 0,
+                'status'          => 'completed',
+                'payment_method'  => $data['payment_method'] ?? 'cash',
+                'workflow_id'       => $workflow['id'],
+                'workflow_snapshot' => $workflow,
+                'customer_id'       => $data['customer_id'] ?? null,
+                'created_by'      => $request->user()->id,
+                'idempotency_key' => $idempotencyKey,
+                'idempotency_hash' => $requestHash,
+            ]);
+
+            $products = Product::where('shop_owner_id', $shop->id)
+                ->whereIn('id', collect($data['items'])->pluck('product_id')->unique())
+                ->with([
+                    'units',
+                    'variants' => fn ($query) => $query->where('status', 'active'),
+                    'priceRules',
+                    'bundle.items' => fn ($query) => $query->orderBy('component_product_id'),
+                    'bundle.items.component',
+                    'bundle.items.unit',
+                    'bundle.items.variant',
+                ])
+                ->get()
+                ->keyBy('id');
+
+            $subtotal = '0.00';
+            foreach ($data['items'] as $itemIndex => $item) {
+                // Scope to shop so cross-shop product IDs return 404 rather than 500.
+                $product = $products->get($item['product_id']);
+                abort_unless($product, 404);
+                $this->stock->assertVisibleAtBranch($product, $branchId, strict: true);
+                $unit = $product->units->firstWhere('id', (int) $item['unit_id']);
+                abort_unless($unit, 404);
+                abort_if(! $unit->is_sellable, 422, "The selected unit cannot be sold for \"{$product->name}\".");
+                abort_if(
+                    ! ($workflow['rules']['allow_alternate_units'] ?? false) && ! $unit->is_base,
+                    422,
+                    "Alternate sale units are disabled in this sales flow for \"{$product->name}\"."
+                );
+
+                // Resolve variant when sent.
+                $variant = null;
+                if (! empty($item['variant_id'])) {
+                    abort_if(
+                        $product->stock_mode !== 'from_variants',
+                        422,
+                        "\"{$product->name}\" does not use variants."
+                    );
+                    $variant = $product->variants->firstWhere('id', (int) $item['variant_id']);
+                    abort_if(! $variant, 422, 'That variant is not available.');
+                }
+
+                abort_if(
+                    $product->stock_mode === 'from_variants' && ! $variant && config('stock.require_variant'),
+                    422,
+                    "Choose a variant for \"{$product->name}\"."
+                );
+
+                $bundle = $product->bundle;
+                try {
+                    $quote = $this->pricing->resolvePrice(
+                        $product,
+                        $unit,
+                        $pricingQuantities[$item['product_id'].':'.$item['unit_id']],
+                        isset($item['requested_price']) ? (string) $item['requested_price'] : null,
+                        $request->user(),
+                        $variant,
+                        $bundle ? (string) $bundle->bundle_price : null,
+                    );
+                } catch (PriceBelowMinimumException|MinimumMarginViolationException|\InvalidArgumentException $e) {
+                    throw ValidationException::withMessages([
+                        "items.{$itemIndex}.requested_price" => [$e->getMessage()],
+                    ]);
+                }
+                $unitPrice = $quote['price'];
+
+                if ($bundle) {
+                    $this->saleItems->sellBundle(
+                        $product, $bundle, $unit, $item['quantity'],
+                        $unitPrice, $sale->id, $request->user()->id,
+                        branchId: $branchId,
+                    );
+                } else {
+                    $this->saleItems->sell(
+                        $product,
+                        $unit,
+                        $item['quantity'],
+                        $unitPrice,
+                        $sale->id,
+                        createdBy: $request->user()->id,
+                        variant: $variant,
+                        branchId: $branchId,
+                    );
+                }
+
+                $subtotal = bcadd($subtotal, bcmul((string) $item['quantity'], $unitPrice, 2), 2);
+            }
+
+            $discount = (string) ($data['discount_amount'] ?? '0.00');
+            $total = bcsub($subtotal, $discount, 2);
+            if (bccomp($total, '0', 2) < 0) {
+                throw ValidationException::withMessages(['discount_amount' => ['Discount cannot exceed the sale subtotal.']]);
+            }
+            
+            $paymentMethods = $payments->pluck('method')->unique();
+            $totalPaid = '0.00';
+            $cashPaid  = '0.00';
+
+            foreach ($payments as $payment) {
+                $totalPaid = bcadd($totalPaid, (string) $payment['amount'], 2);
+                if ($payment['method'] === 'cash') {
+                    $cashPaid = bcadd($cashPaid, (string) $payment['amount'], 2);
+                }
+            }
+
+            $this->workflows->assertSale($workflow, [
+                'customer_id'     => $data['customer_id'] ?? null,
+                'subtotal'        => $subtotal,
+                'discount'        => $discount,
+                'total'           => $total,
+                'paid'            => $totalPaid,
+                'payment_methods' => $paymentMethods->all(),
+            ]);
+
+            $short  = bccomp($totalPaid, $total, 2) < 0;
+            $due    = $short ? bcsub($total, $totalPaid, 2) : '0.00';
+            $change = $short ? '0.00' : bcsub($totalPaid, $total, 2);   // never negative
+            if (bccomp($change, '0', 2) > 0 && bccomp($change, $cashPaid, 2) > 0) {
+                throw ValidationException::withMessages(['payments' => ['Change can only be given from cash payments.']]);
+            }
+
+            $primaryMethod = match ($paymentMethods->count()) {
+                0       => 'credit',
+                1       => $paymentMethods->first(),
+                default => 'mixed',
+            };
+
+            $sale->update([
+                'subtotal'        => $subtotal,
+                'total_amount'    => $total,
+                'amount_received' => $totalPaid,
+                'payment_method'  => $primaryMethod,
+                'amount_due'      => $due,
+                'payment_status'  => bccomp($due, '0', 2) === 0 ? 'paid' : (bccomp($totalPaid, '0', 2) > 0 ? 'partial' : 'unpaid'),
+            ]);
+
+            // Store what each method actually kept: change comes out of cash.
+            $changeLeft = $change;
+            foreach ($payments as $payment) {
+                $amount = (string) $payment['amount'];
+                if ($payment['method'] === 'cash' && bccomp($changeLeft, '0', 2) > 0) {
+                    $take = bccomp($changeLeft, $amount, 2) > 0 ? $amount : $changeLeft;
+                    $amount = bcsub($amount, $take, 2);
+                    $changeLeft = bcsub($changeLeft, $take, 2);
+                }
+                if (bccomp($amount, '0', 2) <= 0) continue;
+
+                $sale->payments()->create([
+                    'shop_owner_id'   => $shop->id,
+                    'branch_id'       => $branchId,
+                    'method'          => $payment['method'],
+                    'bank_account_id' => $payment['bank_account_id'],
+                    'amount'          => $amount,
+                ]);
+                if (! empty($payment['bank_account_id'])) {
+                    $accounts->get($payment['bank_account_id'])?->recordTx('in', $amount, [
+                        'branch_id' => $branchId, 'sale_id' => $sale->id,
+                        'description' => "Sale #{$sale->id}", 'created_by' => $request->user()->id,
+                    ]);
+                }
+            }
+
+            if (bccomp($due, '0', 2) > 0) {
+                $this->ledger->recordSale($sale, (int) $data['customer_id'], $total, bcsub($total, $due, 2), $request->user()->id);
+            }
+
+            $this->receiptIssuer->issue($sale->fresh(), $request->user());
+
+            // The drawer keeps tendered cash minus the change handed back.
+            $netCash = bcsub($cashPaid, $change, 2);
+            if (bccomp($netCash, '0', 2) > 0) {
+                $this->cashRegisterService->recordSaleTransaction($sale->fresh(), $request->user()->id, $netCash);
+            }
+
+            return $sale;
+            });
+        } catch (\Illuminate\Database\QueryException $exception) {
+            if (! $idempotencyKey) {
+                throw $exception;
+            }
+
+            $existing = Sale::where('shop_owner_id', $shop->id)->where('idempotency_key', $idempotencyKey)->first();
+            if (! $existing) {
+                throw $exception;
+            }
+
+            return $this->idempotentResponse($existing, $requestHash);
+        }
+
+        $receipt = $sale->receipts()->where('receipt_type', 'sale')->firstOrFail();
+        return response()->json($sale->load('items')->setRelation('receipt', $receipt), 201);
+    }
+
+    private function idempotentResponse(Sale $sale, ?string $requestHash)
+    {
+        if (! hash_equals((string) $sale->idempotency_hash, (string) $requestHash)) {
+            return response()->json(['message' => 'This sale retry key was already used for different sale details.'], 409);
+        }
+
+        $receipt = $sale->receipts()->where('receipt_type', 'sale')->firstOrFail();
+
+        return response()->json($sale->load('items')->setRelation('receipt', $receipt), 200);
+    }
+
+    private function canonicalize(array $value): array
+    {
+        if (array_is_list($value)) {
+            return array_map(fn ($item) => is_array($item) ? $this->canonicalize($item) : $item, $value);
+        }
+
+        ksort($value);
+        foreach ($value as $key => $item) {
+            if (is_array($item)) {
+                $value[$key] = $this->canonicalize($item);
+            }
+        }
+
+        return $value;
+    }
+}
+
+
+============================================================
+FILE: app/Http/Controllers/Api/PriceQuoteController.php
+============================================================
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Exceptions\MinimumMarginViolationException;
+use App\Exceptions\PriceBelowMinimumException;
+use App\Models\Product;
+use App\Services\PricingService;
+use App\Services\ProductStockService;
+use App\Traits\ResolvesShop;
+use Illuminate\Http\Request;
+use InvalidArgumentException;
+
+class PriceQuoteController extends Controller
+{
+    use ResolvesShop;
+
+    public function __construct(private PricingService $pricing, private ProductStockService $stock)
+    {
+    }
+
+    /** POS calls this before ringing up a sale item, to resolve what price to actually charge. */
+    public function store(Request $request)
+    {
+        $data = $request->validate([
+            'product_id' => 'required|exists:products,id',
+            'unit_id' => 'required|exists:product_units,id',
+            'quantity' => 'required|numeric|min:0.0001',
+            'requested_price' => 'nullable|decimal:0,2|min:0',
+            'variant_id' => 'nullable|integer',
+            'branch_id' => 'nullable|integer',
+        ]);
+
+        $product = $this->ownedProduct($request, Product::findOrFail($data['product_id']));
+        $productUnit = $product->units()->findOrFail($data['unit_id']);
+        $shop = $request->user()->shopOwner ?? $request->user()->staff?->shopOwner;
+        abort_unless($shop, 403);
+        $branchId = $this->stock->resolveBranchId($request, (int) $shop->id, required: true, requestedBranchId: $data['branch_id'] ?? null);
+        $this->stock->assertVisibleAtBranch($product, $branchId, strict: true);
+
+        $variant = null;
+        if (! empty($data['variant_id'])) {
+            abort_if($product->stock_mode !== 'from_variants', 422, 'This product does not use variants.');
+            $variant = $product->variants()->where('status', 'active')->findOrFail($data['variant_id']);
+        }
+
+        $bundle = $product->bundle()->first();
+
+        try {
+            $result = $this->pricing->resolvePrice(
+                $product,
+                $productUnit,
+                $data['quantity'],
+                isset($data['requested_price']) ? (string) $data['requested_price'] : null,
+                $request->user(),
+                $variant,
+                $bundle ? (string) $bundle->bundle_price : null,
+            );
+        } catch (PriceBelowMinimumException|MinimumMarginViolationException|InvalidArgumentException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
+        }
+
+        return response()->json($result);
+    }
+}
+
+
+============================================================
+FILE: app/Http/Controllers/Api/SalesWorkflowController.php
+============================================================
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Models\SalesWorkflow;
+use App\Services\SalesWorkflowService as Svc;
+use App\Traits\ResolvesShop;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
+
+class SalesWorkflowController extends Controller
+{
+    use ResolvesShop;
+
+    /** Owner management list. */
+    public function index(Request $request)
+    {
+        return SalesWorkflow::where('shop_owner_id', $this->shop($request)->id)
+            ->orderByDesc('is_default')->orderBy('name')->get();
+    }
+
+    /** What the POS needs: active profiles for a branch. A shop with none gets a virtual "Standard". */
+    public function active(Request $request)
+    {
+        $shop = $this->shop($request);
+        $branchId = $request->query('branch_id');
+
+        $rows = SalesWorkflow::where('shop_owner_id', $shop->id)->where('is_active', true)
+            ->where(fn ($q) => $q->whereNull('branch_id')->when($branchId, fn ($q) => $q->orWhere('branch_id', $branchId)))
+            ->orderByDesc('is_default')->orderBy('name')->get();
+
+        if ($rows->isEmpty()) {
+            return [['id' => null, 'name' => 'Standard', 'is_default' => true, 'rules' => Svc::DEFAULT_RULES]];
+        }
+        return $rows->map(fn ($w) => [
+            'id' => $w->id, 'name' => $w->name, 'is_default' => $w->is_default,
+            'rules' => Svc::withDefaults($w->rules),
+        ])->values();
+    }
+
+    public function store(Request $request)
+    {
+        $shop = $this->shop($request);
+        $data = $this->validated($request, $shop->id);
+
+        $wf = DB::transaction(function () use ($data, $shop) {
+            if (! empty($data['is_default'])) $this->clearDefault($shop->id, $data['branch_id'] ?? null);
+            return SalesWorkflow::create($data + ['shop_owner_id' => $shop->id]);
+        });
+        return response()->json($wf, 201);
+    }
+
+    public function update(Request $request, int $workflow)
+    {
+        $shop = $this->shop($request);
+        $wf = SalesWorkflow::where('shop_owner_id', $shop->id)->findOrFail($workflow);
+        $data = $this->validated($request, $shop->id, $wf->id);
+
+        DB::transaction(function () use ($wf, $data, $shop) {
+            if (! empty($data['is_default'])) $this->clearDefault($shop->id, $data['branch_id'] ?? null, $wf->id);
+            if ($wf->rules != $data['rules']) $data['version'] = $wf->version + 1;
+            $wf->update($data);
+        });
+        return $wf->fresh();
+    }
+
+    public function destroy(Request $request, int $workflow)
+    {
+        // Past sales keep their own workflow_snapshot, so deleting is safe.
+        SalesWorkflow::where('shop_owner_id', $this->shop($request)->id)->findOrFail($workflow)->delete();
+        return response()->noContent();
+    }
+
+    private function clearDefault(int $shopId, ?int $branchId, ?int $except = null): void
+    {
+        SalesWorkflow::where('shop_owner_id', $shopId)->where('branch_id', $branchId)
+            ->when($except, fn ($q) => $q->where('id', '!=', $except))->update(['is_default' => false]);
+    }
+
+    private function validated(Request $request, int $shopId, ?int $ignoreId = null): array
+    {
+        $data = $request->validate([
+            'name' => ['required', 'string', 'max:100',
+                Rule::unique('sales_workflows', 'name')->where('shop_owner_id', $shopId)->ignore($ignoreId)],
+            'branch_id' => ['nullable', 'integer', Rule::exists('branches', 'id')->where('shop_owner_id', $shopId)],
+            'is_default' => 'sometimes|boolean',
+            'is_active' => 'sometimes|boolean',
+            'rules.customer_mode' => 'required|in:hidden,optional,required',
+            'rules.allow_discount' => 'required|boolean',
+            'rules.max_discount_percent' => 'nullable|numeric|min:0|max:100',
+            'rules.allowed_payment_methods' => 'required|array|min:1',
+            'rules.allowed_payment_methods.*' => 'in:cash,card,mobile_wallet,bank_transfer',
+            'rules.allow_partial' => 'required|boolean',
+            'rules.allow_credit' => 'required|boolean',
+            'rules.allow_alternate_units' => 'sometimes|boolean',
+        ]);
+
+        $r = $data['rules'];
+        if (($r['allow_partial'] || $r['allow_credit']) && $r['customer_mode'] === 'hidden') {
+            throw ValidationException::withMessages(['rules.customer_mode' => ['Credit and partial payments need customers enabled.']]);
+        }
+        return $data;
+    }
+}
+
+
+============================================================
+FILE: app/Http/Controllers/Api/SalesController.php
+============================================================
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Models\InventoryMovement;
+use App\Models\BankAccount;
+use App\Models\Product;
+use App\Models\ProductUnit;
+use App\Models\ProductVariant;
+use App\Models\CustomerLedgerEntry;
+use App\Models\CustomerPaymentAllocation;
+use App\Models\Sale;
+use App\Models\SaleItem;
+use App\Services\InventoryMovementService;
+use App\Traits\ResolvesShop;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+
+class SalesController extends Controller
+{
+    use ResolvesShop;
+
+    public function __construct(private InventoryMovementService $movements, private \App\Services\ReceiptIssuer $receiptIssuer, private \App\Services\CashRegisterService $cashRegister, private \App\Services\CustomerLedgerService $ledger) {}
+
+    public function overview(Request $request)
+    {
+        $shop = $this->shop($request);
+        $this->authorizeAction($request, 'sales.view');
+
+        $done = fn () => $this->salesFor($request, $shop->id)->where('status', 'completed');
+        $today = now()->startOfDay();
+        $month = now()->startOfMonth();
+
+        $top = SaleItem::whereHas('sale', fn ($q) => $this->salesFor($request, $shop->id, $q)->where('status', 'completed'))
+            ->with('product:id,name')
+            ->selectRaw('product_id, SUM(base_quantity) as total_quantity, SUM(quantity * unit_price) as total_revenue')
+            ->groupBy('product_id')->orderByDesc('total_quantity')->limit(5)->get();
+
+        return response()->json([
+            'metrics' => [
+                'total_sales' => $done()->sum('total_amount'),
+                'today_sales' => $done()->where('created_at', '>=', $today)->sum('total_amount'),
+                'month_sales' => $done()->where('created_at', '>=', $month)->sum('total_amount'),
+                'total_orders' => $done()->count(),
+                'today_orders' => $done()->where('created_at', '>=', $today)->count(),
+            ],
+            'recent_sales' => $done()->with(['items.product:id,name', 'createdBy:id,name'])->latest('id')->take(10)->get(),
+            'top_products' => $top,
+        ]);
+    }
+
+    public function index(Request $request)
+    {
+        $shop = $this->shop($request);
+        $this->authorizeAction($request, 'sales.view');
+
+        return $this->salesFor($request, $shop->id)
+            ->when($request->filled('status'), fn ($q) => $q->where('status', $request->status))
+            ->when($request->filled('q'), function ($q) use ($request) {
+                $term = trim((string) $request->input('q'));
+                $q->where(function ($query) use ($term) {
+                    if (ctype_digit($term)) $query->where('id', (int) $term);
+                    else $query->whereHas('customer', fn ($customer) => $customer->where('name', 'like', "%{$term}%"));
+                });
+            })
+            ->when($request->filled('branch_id') && ! $request->user()->isBranchHead(), fn ($q) => $q->where('branch_id', $request->integer('branch_id')))
+            ->when($request->filled('from'), fn ($q) => $q->whereDate('created_at', '>=', $request->input('from')))
+            ->when($request->filled('to'), fn ($q) => $q->whereDate('created_at', '<=', $request->input('to')))
+            ->with(['items.product:id,name', 'createdBy:id,name', 'customer:id,name', 'branch:id,name'])
+            ->withCount(['productReturns as returns_count' => fn ($q) =>
+                $q->whereNotIn('status', ['voided', 'reject'])
+            ])
+            ->latest('id')->paginate(min(100, max(1, (int) $request->input('per_page', 20))));
+    }
+
+    public function show(Request $request, Sale $sale)
+    {
+        $sale = $this->salesFor($request, $this->shop($request)->id)->whereKey($sale->id)->firstOrFail();
+        $this->authorizeAction($request, 'sales.view');
+
+        return $sale->load([
+            'items.product:id,name,sku',
+            'createdBy:id,name',
+            'customer:id,name,phone',
+            'branch:id,name',
+            'productReturns.items',
+            'cashRegisterTransactions.cashRegister:id,name',
+            'payments.bankAccount:id,bank_name,account_type',
+        ]);
+    }
+
+    public function void(Request $request, Sale $sale)
+    {
+        $shop = $this->shop($request);
+        $branchId = $this->branchIdFor($request, (int) $shop->id);
+        $sale = $this->salesFor($request, $shop->id)->whereKey($sale->id)->firstOrFail();
+        $this->authorizeAction($request, 'sales.refunds.create');
+
+        abort_if($sale->branch_id === null, 422, 'This historical sale has no branch attribution, so its stock cannot be safely returned to a branch.');
+
+        $data = $request->validate(['reason' => 'required|string|max:255']);
+
+        DB::transaction(function () use ($sale, $data, $request, $shop, $branchId) {
+            $locked = Sale::where('shop_owner_id', $shop->id)
+                ->when($branchId, fn ($query) => $query->where('branch_id', $branchId))
+                ->whereKey($sale->id)->lockForUpdate()->firstOrFail();
+            abort_if($locked->status === 'voided', 409, 'This sale is already voided.');
+            abort_if($locked->status !== 'completed', 422, 'Only completed sales can be voided.');
+            $onAccount = CustomerLedgerEntry::where('sale_id', $locked->id)->exists();
+            abort_if(
+                CustomerPaymentAllocation::where('sale_id', $locked->id)->exists(),
+                422, 'Payments have been collected on this sale, so it cannot be voided yet.');
+            abort_if(
+                $locked->productReturns()->whereNotIn('status', ['voided', 'reject'])->exists(),
+                422, 'This sale has returns, so it cannot be voided.');
+
+            $itemIds = $locked->items()->pluck('id');
+
+            $sold = InventoryMovement::where('movement_type', 'sale')
+                ->where(function ($q) use ($locked, $itemIds) {
+                    $q->where(fn ($a) => $a->where('reference_type', SaleItem::class)->whereIn('reference_id', $itemIds))
+                      ->orWhere(fn ($b) => $b->where('reference_type', Sale::class)->where('reference_id', $locked->id));
+                })->get();
+
+            foreach ($sold as $m) {
+                $product = Product::withTrashed()->findOrFail($m->product_id);
+
+                if ($product->stock_mode === 'from_components') {
+                    continue;
+                }
+
+                $this->movements->saleReturn(
+                    $product,
+                    ProductUnit::findOrFail($m->unit_id),
+                    ltrim((string) $m->quantity, '-'),
+                    Sale::class,
+                    $locked->id,
+                    $request->user()->id,
+                    $m->variant_id ? ProductVariant::withTrashed()->find($m->variant_id) : null,
+                    branchId: $locked->branch_id,
+                );
+            }
+
+            $locked->forceFill([
+                'status' => 'voided', 'voided_at' => now(),
+                'voided_by' => $request->user()->id, 'void_reason' => $data['reason'],
+            ])->save();
+
+            if ($onAccount) {   // unpaid credit sale: no money moved, just cancel the debt
+                $this->ledger->reverseSale($locked, $request->user()->id);
+            }
+            $this->receiptIssuer->issue($locked->fresh(), $request->user(), 'refund');
+            if (! $onAccount) {
+                $this->cashRegister->recordSaleVoid($locked, $request->user()->id, $data['reason']);
+            }
+
+            // Money that went into a bank/wallet account must come back out of its ledger.
+            $payments = $locked->payments;
+            $bankAccounts = BankAccount::where('shop_owner_id', $shop->id)
+                ->whereIn('id', $payments->pluck('bank_account_id')->filter()->unique())
+                ->get()->keyBy('id');
+
+            foreach ($payments as $payment) {
+                if (empty($payment->bank_account_id)) continue;
+                $bankAccounts->get($payment->bank_account_id)?->recordTx('out', (string) $payment->amount, [
+                        'branch_id' => $locked->branch_id, 'sale_id' => $locked->id,
+                        'description' => "Void of sale #{$locked->id}", 'created_by' => $request->user()->id,
+                    ]);
+            }
+        });
+
+        return response()->json($sale->fresh());
+    }
+
+    private function salesFor(Request $request, int $shopId, $query = null)
+    {
+        $query ??= Sale::query();
+        $query->where('shop_owner_id', $shopId);
+
+        if ($branchId = $this->branchIdFor($request, $shopId)) {
+            $query->where('branch_id', $branchId);
+        }
+
+        return $query;
+    }
+
+    private function branchIdFor(Request $request, int $shopId): ?int
+    {
+        $user = $request->user();
+
+        if (! $user->isBranchHead()) return null;
+
+        $branchId = $user->staff?->branch_id;
+        abort_if(! $branchId, 403, 'Your Branch Head assignment is missing. Contact the shop owner.');
+        abort_unless(
+            DB::table('branches')->where('id', $branchId)->where('shop_owner_id', $shopId)->where('is_active', true)->exists(),
+            403,
+            'Your assigned branch is unavailable. Contact the shop owner.'
+        );
+
+        return (int) $branchId;
+    }
+}
+
+
+============================================================
+FILE: app/Services/SaleItemService.php
+============================================================
+<?php
+
+namespace App\Services;
+
+use App\Models\Product;
+use App\Models\ProductBundle;
+use App\Models\ProductUnit;
+use App\Models\ProductVariant;
+use App\Models\SaleItem;
+use Illuminate\Support\Facades\DB;
+use InvalidArgumentException;
+
+class SaleItemService
+{
+    public function __construct(
+        private InventoryMovementService $movements,
+        private UnitConversionService $conversion,
+        private BundleSaleService $bundleSales,
+    ) {
+    }
+
+    /**
+     * Sell $quantity of $product in $productUnit's unit. Creates the sale_items row AND
+     * the matching 'sale' inventory movement in one transaction.
+     */
+    public function sell(
+        Product $product,
+        ProductUnit $productUnit,
+        string|float $quantity,
+        string $unitPrice,
+        int $saleId,
+        ?string $originalUnitPrice = null,
+        string $discountAmount = '0.00',
+        ?int $createdBy = null,
+        bool $allowNegativeStock = false,
+        ?ProductVariant $variant = null,
+        ?int $branchId = null,
+    ): SaleItem {
+        if (! $productUnit->is_sellable) {
+            throw new InvalidArgumentException(
+                "Unit #{$productUnit->id} is not marked sellable for product #{$product->id}."
+            );
+        }
+
+        $operation = function () use ($product, $productUnit, $quantity, $unitPrice, $saleId, $originalUnitPrice, $discountAmount, $createdBy, $allowNegativeStock, $variant, $branchId) {
+            $baseQuantity = $this->conversion->toBaseQuantity($productUnit, $quantity);
+
+            $saleItem = SaleItem::create([
+                'sale_id'             => $saleId,
+                'product_id'          => $product->id,
+                'variant_id'          => $variant?->id,
+                'unit_id'             => $productUnit->id,
+                'quantity'            => (string) $quantity,
+                'base_quantity'       => $baseQuantity,
+                'unit_price'          => $unitPrice,
+                'original_unit_price' => $originalUnitPrice ?? ($variant?->selling_price ?? $productUnit->selling_price),
+                'discount_amount'     => $discountAmount,
+            ]);
+
+            $this->movements->sale(
+                $product,
+                $productUnit,
+                $quantity,
+                referenceType: SaleItem::class,
+                referenceId: $saleItem->id,
+                createdBy: $createdBy,
+                allowNegativeStock: $allowNegativeStock,
+                variant: $variant,
+                branchId: $branchId,
+                withinExistingTransaction: true,
+            );
+
+            return $saleItem;
+        };
+
+        return DB::transactionLevel() > 0 ? $operation() : DB::transaction($operation);
+    }
+
+    /**
+     * Sell a bundle product: creates the SaleItem for the bundle itself,
+     * then deducts stock only from its components (the bundle has no ledger rows).
+     */
+    public function sellBundle(
+        Product $bundleProduct,
+        ProductBundle $bundle,
+        ProductUnit $unit,
+        string|float $quantity,
+        string $unitPrice,
+        int $saleId,
+        ?int $createdBy = null,
+        ?int $branchId = null,
+    ): SaleItem {
+        if (! $unit->is_sellable) {
+            throw new InvalidArgumentException("Unit #{$unit->id} is not sellable for product #{$bundleProduct->id}.");
+        }
+
+        $operation = function () use ($bundleProduct, $bundle, $unit, $quantity, $unitPrice, $saleId, $createdBy, $branchId) {
+            $baseQuantity = $this->conversion->toBaseQuantity($unit, $quantity);
+
+            $item = SaleItem::create([
+                'sale_id'             => $saleId,
+                'product_id'          => $bundleProduct->id,
+                'unit_id'             => $unit->id,
+                'quantity'            => (string) $quantity,
+                'base_quantity'       => $baseQuantity,
+                'unit_price'          => $unitPrice,
+                'original_unit_price' => (string) $bundle->bundle_price,
+                'discount_amount'     => '0.00',
+            ]);
+
+            // The bundle itself never gets a movement; only its components do.
+            $this->bundleSales->deductComponents(
+                $bundle,
+                $baseQuantity,
+                $createdBy,
+                SaleItem::class,
+                $item->id,
+                branchId: $branchId,
+            );
+
+            return $item;
+        };
+
+        return DB::transactionLevel() > 0 ? $operation() : DB::transaction($operation);
+    }
+}
+
+
+============================================================
+FILE: app/Services/PricingService.php
+============================================================
+<?php
+
+namespace App\Services;
+
+use App\Enums\PricingMode;
+use App\Exceptions\MinimumMarginViolationException;
+use App\Exceptions\PriceBelowMinimumException;
+use App\Models\Product;
+use App\Models\ProductUnit;
+use App\Models\ProductVariant;
+use App\Models\User;
+use Illuminate\Validation\ValidationException;
+use InvalidArgumentException;
+
+class PricingService
+{
+    /**
+     * Resolve the server-authoritative POS price and enforce the configured margin floor.
+     */
+    public function resolvePrice(
+        Product $product,
+        ProductUnit $productUnit,
+        string|float $quantity,
+        ?string $requestedPrice,
+        User $user,
+        ?ProductVariant $variant = null,
+        ?string $fixedPriceOverride = null,
+    ): array {
+        $mode = PricingMode::from($product->pricing_mode);
+        $listPrice = $fixedPriceOverride ?? (string) ($variant?->selling_price ?? $productUnit->selling_price);
+        $tier = null;
+        if ($mode === PricingMode::Wholesale) {
+            $tier = $product->relationLoaded('priceRules')
+                ? $product->priceRules
+                    ->where('unit_id', $productUnit->id)
+                    ->filter(fn ($rule) => bccomp((string) $rule->min_quantity, (string) $quantity, 4) <= 0)
+                    ->sort(fn ($a, $b) => bccomp((string) $b->min_quantity, (string) $a->min_quantity, 4))
+                    ->first()
+                : $product->priceRules()
+                    ->where('unit_id', $productUnit->id)
+                    ->where('min_quantity', '<=', $quantity)
+                    ->orderByDesc('min_quantity')
+                    ->first();
+        }
+
+        if (! $productUnit->is_base && $productUnit->selling_price === null && $mode !== PricingMode::Wholesale) {
+            throw ValidationException::withMessages([
+                'items' => ['Set this product to wholesale pricing and add a price tier for the selected sale unit.'],
+            ]);
+        }
+
+        if ($mode === PricingMode::Wholesale && $tier === null && ! $productUnit->is_base) {
+            $unitName = $productUnit->unit?->name ?? 'selected unit';
+            throw ValidationException::withMessages([
+                'items' => ["Add a wholesale price tier for {$unitName} at this quantity before selling it."],
+            ]);
+        }
+
+        $price = match ($mode) {
+            // The catalog price is authoritative; never accept a browser-supplied override.
+            PricingMode::Fixed => $listPrice,
+            PricingMode::Negotiable => $this->resolveNegotiablePrice($requestedPrice, $user),
+            PricingMode::PriceRange => $this->resolvePriceRangePrice($product, $listPrice, $requestedPrice),
+            // Below the first tier, use the ordinary selling price.
+            PricingMode::Wholesale => (string) ($tier?->price ?? $listPrice),
+        };
+
+        return $this->applyMarginProtection($product, $productUnit, $variant, $price) + [
+            'pricing_mode' => $mode->value,
+            'quantity' => (string) $quantity,
+            'tier_min_quantity' => $tier?->min_quantity,
+            'tier_price' => $tier?->price,
+        ];
+    }
+
+    /** Cashier enters an agreed price; requires negotiate-price permission (spec §5). */
+    private function resolveNegotiablePrice(?string $requestedPrice, User $user): string
+    {
+        if ($requestedPrice === null) {
+            throw new InvalidArgumentException('Negotiable pricing requires an agreed price.');
+        }
+
+        if (! $user->isShopOwner() && ! $user->isSuperAdmin() && ! $user->can('negotiate-price')) {
+            throw new InvalidArgumentException('User lacks permission to negotiate prices.');
+        }
+
+        return $requestedPrice;
+    }
+
+    /** Listed price plus a configurable floor — requested price must not go below product.min_price. */
+    private function resolvePriceRangePrice(Product $product, string $listPrice, ?string $requestedPrice): string
+    {
+        $price = $requestedPrice ?? $listPrice;
+
+        if ($product->min_price !== null && bccomp($price, (string) $product->min_price, 2) < 0) {
+            throw new PriceBelowMinimumException(
+                "Price {$price} is below product #{$product->id}'s configured minimum {$product->min_price}."
+            );
+        }
+
+        return $price;
+    }
+
+    /** Quantity-tiered pricing: the highest minimum quantity not exceeding the order quantity applies. */
+    public function wholesaleTierPrice(Product $product, ProductUnit $productUnit, string $quantity): ?string
+    {
+        $rule = $product->priceRules()
+            ->where('unit_id', $productUnit->id)
+            ->where('min_quantity', '<=', $quantity)
+            ->orderByDesc('min_quantity')
+            ->first();
+
+        return $rule?->price;
+    }
+
+    /** Computes the minimum price using either a percentage or fixed-money margin. */
+    public function minimumSellingPrice(Product $product, ProductUnit $productUnit, ?ProductVariant $variant = null): ?string
+    {
+        $cost = $variant?->purchase_price ?? $productUnit->purchase_price ?? $product->cost_price;
+        $type = $product->min_margin_type;
+        $value = $product->min_margin_value;
+
+        // Keep existing products working until their old percentage value is migrated through the form.
+        if ($value === null && $product->min_margin_percent !== null) {
+            $type ??= 'percentage';
+            $value = $product->min_margin_percent;
+        }
+
+        if ($cost === null || $value === null) {
+            return null;
+        }
+
+        if ($type === 'amount') {
+            return bcadd((string) $cost, (string) $value, 2);
+        }
+
+        $multiplier = bcadd('1', bcdiv((string) $value, '100', 6), 6);
+
+        return bcmul((string) $cost, $multiplier, 2);
+    }
+
+    /** Rejects below-floor pricing; exceptions need a separately audited approval workflow. */
+    private function applyMarginProtection(Product $product, ProductUnit $productUnit, ?ProductVariant $variant, string $price): array
+    {
+        $floor = $this->minimumSellingPrice($product, $productUnit, $variant);
+
+        if ($floor !== null && bccomp($price, $floor, 2) < 0) {
+            throw new MinimumMarginViolationException(
+                "Price {$price} is below the minimum selling price {$floor} set by the product margin."
+            );
+        }
+
+        return ['price' => $price, 'requires_approval' => false];
+    }
+}
+
+
+============================================================
+FILE: app/Services/ReceiptIssuer.php
+============================================================
+<?php
+
+namespace App\Services;
+
+use App\Models\Branch;
+use App\Models\ProductVariant;
+use App\Models\Receipt;
+use App\Models\Sale;
+use App\Models\User;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Carbon;
+
+class ReceiptIssuer
+{
+    public function issue(Sale $sale, User $issuer, string $type = 'sale'): Receipt
+    {
+        $existing = Receipt::where('shop_owner_id', $sale->shop_owner_id)->where('sale_id', $sale->id)->where('receipt_type', $type)->first();
+        if ($existing) return $existing;
+
+        $branch = Branch::where('shop_owner_id', $sale->shop_owner_id)->whereKey($sale->branch_id)->lockForUpdate()->firstOrFail();
+        $issuedAt = $type === 'sale' ? ($sale->created_at ?? now()) : now();
+        $date = Carbon::parse($issuedAt)->toDateString();
+        $sequence = DB::table('receipt_sequences')->where('shop_owner_id', $sale->shop_owner_id)->where('branch_id', $branch->id)->where('sequence_date', $date)->lockForUpdate()->first();
+        if (! $sequence) {
+            DB::table('receipt_sequences')->insert(['shop_owner_id' => $sale->shop_owner_id, 'branch_id' => $branch->id, 'sequence_date' => $date, 'last_number' => 1, 'created_at' => now(), 'updated_at' => now()]);
+            $number = 1;
+        } else {
+            $number = (int) $sequence->last_number + 1;
+            DB::table('receipt_sequences')->where('id', $sequence->id)->update(['last_number' => $number, 'updated_at' => now()]);
+        }
+
+        $sale->loadMissing(['shopOwner', 'createdBy', 'customer', 'items.product', 'items.unit.unit', 'payments.bankAccount:id,bank_name,account_type']);
+        $items = $sale->items->map(function ($item) {
+            $variant = $item->variant_id ? ProductVariant::withTrashed()->find($item->variant_id) : null;
+            $quantity = (float) $item->quantity;
+            $unitPrice = (float) $item->unit_price;
+            $lineDiscount = (float) $item->discount_amount;
+            return [
+                'product_name' => $item->product?->name ?? 'Product',
+                'sku' => $item->product?->sku,
+                'variant' => $variant?->display_label,
+                'quantity' => $item->quantity,
+                'unit' => $item->unit?->unit?->symbol ?: ($item->unit?->unit?->name ?: 'unit'),
+                'unit_price' => $item->unit_price,
+                'discount' => $item->discount_amount,
+                'line_total' => number_format(max(0, $quantity * $unitPrice - $lineDiscount), 2, '.', ''),
+            ];
+        })->values()->all();
+        
+        // Build payments array for receipt
+        $payments = $sale->payments->map(function ($payment) {
+            return [
+                'method' => $payment->method,
+                'tender_type' => $payment->bankAccount?->tenderType() ?: $payment->method,
+                'amount' => $payment->amount,
+                'bank_name' => $payment->bankAccount?->bank_name,
+                'bank_account_ref' => $payment->bankAccount ? $payment->bankAccount->bank_name . ' ' . $payment->bankAccount->number_masked : null,
+            ];
+        })->values()->all();
+        
+        $original = $type === 'refund' ? Receipt::where('shop_owner_id', $sale->shop_owner_id)->where('sale_id', $sale->id)->where('receipt_type', 'sale')->value('receipt_number') : null;
+        $snapshot = [
+            'document_type' => $type,
+            'original_receipt_number' => $original,
+            'shop' => ['name' => $sale->shopOwner?->shop_name ?? 'Shop', 'address' => $sale->shopOwner?->address, 'phone' => $sale->shopOwner?->phone],
+            'branch' => ['name' => $branch->name, 'address' => $branch->address, 'phone' => $branch->phone],
+            'sale' => ['id' => $sale->id, 'status_at_issue' => $sale->status, 'issued_at' => Carbon::parse($issuedAt)->toIso8601String(), 'cashier' => $sale->createdBy?->name ?? $issuer->name, 'payment_method' => $sale->payment_method ?? 'cash'],
+            'items' => $items,
+            'subtotal' => $sale->subtotal,
+            'discount' => $sale->total_discount,
+            'tax' => '0.00',
+            'total' => $sale->total_amount,
+            'amount_paid'    => bcsub((string) $sale->total_amount, (string) ($sale->amount_due ?? 0), 2),
+            'amount_due'     => (string) ($sale->amount_due ?? '0.00'),
+            'payment_status' => $sale->payment_status ?? 'paid',
+            'customer'       => $sale->customer ? ['id' => $sale->customer->id, 'name' => $sale->customer->name, 'phone' => $sale->customer->phone] : null,
+            'amount_received' => $sale->amount_received ?? $sale->total_amount,
+            'change' => number_format(max(0, (float) ($sale->amount_received ?? $sale->total_amount) - (float) $sale->total_amount), 2, '.', ''),
+            'payments' => $payments,
+            'refund_reason' => $type === 'refund' ? $sale->void_reason : null,
+            'currency' => 'MMK',
+            'footer' => 'Thank you for shopping with us!',
+        ];
+
+        return Receipt::create([
+            'shop_owner_id' => $sale->shop_owner_id,
+            'branch_id' => $branch->id,
+            'sale_id' => $sale->id,
+            'receipt_number' => sprintf('RCT-B%03d-%s-%06d', $branch->id, Carbon::parse($issuedAt)->format('Ymd'), $number),
+            'receipt_type' => $type,
+            'status' => 'issued',
+            'issued_at' => $issuedAt,
+            'issued_by' => $issuer->id,
+            'document_snapshot' => $snapshot,
+        ]);
+    }
+}
+
+
+============================================================
+FILE: app/Services/CashRegisterService.php
+============================================================
+<?php
+
+namespace App\Services;
+
+use App\Models\CashRegister;
+use App\Models\CashRegisterAuditLog;
+use App\Models\CashRegisterTransaction;
+use App\Models\Sale;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
+
+class CashRegisterService
+{
+    public function __construct(private ShopFeatures $features) {}
+
+    /** Append one immutable audit row. Always call inside the same transaction as the change. */
+    public function audit(CashRegister $register, string $action, ?int $userId, array $data = []): CashRegisterAuditLog
+    {
+        return CashRegisterAuditLog::create([
+            'shop_owner_id'    => $register->shop_owner_id,
+            'branch_id'        => $register->branch_id,
+            'cash_register_id' => $register->id,
+            'user_id'          => $userId,
+            'action'           => $action,
+            'amount'           => $data['amount'] ?? null,
+            'balance_before'   => $data['balance_before'] ?? null,
+            'balance_after'    => $data['balance_after'] ?? null,
+            'description'      => isset($data['description']) ? Str::limit($data['description'], 250, '') : null,
+            'sale_id'          => $data['sale_id'] ?? null,
+            'meta'             => ! empty($data['meta']) ? $data['meta'] : null,
+            'ip_address'       => request()?->ip(),
+        ]);
+    }
+
+    /** Opening sets the float exactly once. (Old code set the balance AND recorded an adjustment, doubling it.) */
+    public function open(CashRegister $register, string $opening, int $userId): CashRegister
+    {
+        return DB::transaction(function () use ($register, $opening, $userId) {
+            $locked = CashRegister::whereKey($register->id)->lockForUpdate()->firstOrFail();
+            abort_if($locked->status === 'open', 422, 'Cash register is already open.');
+
+            $before = (string) $locked->current_balance;
+            $locked->update([
+                'status' => 'open',
+                'opening_balance' => $opening,
+                'current_balance' => $opening,
+                'opened_at' => now(),
+                'opened_by' => $userId,
+            ]);
+
+            CashRegisterTransaction::create([
+                'shop_owner_id' => $locked->shop_owner_id,
+                'branch_id' => $locked->branch_id,
+                'cash_register_id' => $locked->id,
+                'transaction_type' => 'adjustment',
+                'amount' => $opening,
+                'description' => 'Opening balance',
+                'created_by' => $userId,
+            ]);
+
+            $this->audit($locked, 'opened', $userId, [
+                'amount' => $opening, 'balance_before' => $before, 'balance_after' => $opening,
+                'description' => 'Register opened',
+            ]);
+
+            return $locked->fresh();
+        });
+    }
+
+    public function close(CashRegister $register, string $counted, int $userId, ?string $note = null): CashRegister
+    {
+        return DB::transaction(function () use ($register, $counted, $userId, $note) {
+            $locked = CashRegister::whereKey($register->id)->lockForUpdate()->firstOrFail();
+            abort_if($locked->status === 'closed', 422, 'Cash register is already closed.');
+
+            $expected = (string) $locked->current_balance;
+            $counted = number_format((float) $counted, 2, '.', '');
+            $difference = bcsub($counted, $expected, 2);
+
+            $locked->update([
+                'status' => 'closed',
+                'closed_at' => now(),
+                'closed_by' => $userId,
+                'expected_balance' => $expected,
+                'counted_balance' => $counted,
+                'difference' => $difference,
+            ]);
+
+            $this->audit($locked, 'closed', $userId, [
+                'amount' => $counted, 'balance_before' => $expected, 'balance_after' => $counted,
+                'description' => $note ?: 'Register closed',
+                'meta' => ['expected' => $expected, 'counted' => $counted, 'difference' => $difference],
+            ]);
+
+            return $locked->fresh();
+        });
+    }
+
+    /** Amounts are stored signed: sale (+), payout/drop/refund (-), adjustment (own sign). */
+    public function record(CashRegister $register, string $type, string $amount, int $userId, array $extra = []): CashRegisterTransaction
+    {
+        return DB::transaction(function () use ($register, $type, $amount, $userId, $extra) {
+            $locked = CashRegister::whereKey($register->id)->lockForUpdate()->firstOrFail();
+            abort_if($locked->status !== 'open', 422, 'Cash register is closed.');
+
+            $signed = match ($type) {
+                'sale' => ltrim($amount, '-'),
+                'payout', 'drop', 'refund' => '-' . ltrim($amount, '-'),
+                default => $amount,
+            };
+            $before = (string) $locked->current_balance;
+            $balance = bcadd($before, $signed, 2);
+
+            if (in_array($type, ['payout', 'drop', 'adjustment'], true) && bccomp($balance, '0', 2) < 0) {
+                throw ValidationException::withMessages(['amount' => ['Insufficient funds in cash register.']]);
+            }
+
+            $locked->update(['current_balance' => $balance]);
+
+            $tx = CashRegisterTransaction::create([
+                'shop_owner_id'    => $locked->shop_owner_id,
+                'branch_id'        => $locked->branch_id,
+                'cash_register_id' => $locked->id,
+                'transaction_type' => $type,
+                'amount'           => $signed,
+                'created_by'       => $userId,
+            ] + $extra); // sale_id, refund_id, description
+
+            $this->audit($locked, $type, $userId, [
+                'amount' => $signed, 'balance_before' => $before, 'balance_after' => $balance,
+                'description' => $extra['description'] ?? null,
+                'sale_id' => $extra['sale_id'] ?? null,
+                'meta' => array_filter([
+                    'transaction_id' => $tx->id,
+                    'sale_id' => $extra['sale_id'] ?? null,
+                    'refund_id' => $extra['refund_id'] ?? null,
+                ]),
+            ]);
+
+            return $tx;
+        });
+    }
+
+    // Prefer the register assigned to this cashier, else the branch's open one.
+    public function openRegisterFor(int $branchId, ?int $userId = null): ?CashRegister
+    {
+        $open = CashRegister::where('branch_id', $branchId)->where('status', 'open');
+
+        return ($userId ? (clone $open)->where('assigned_to', $userId)->first() : null)
+            ?? $open->orderBy('id')->first();
+    }
+
+    public function recordSaleTransaction(Sale $sale, int $userId, ?string $cashAmount = null): ?CashRegisterTransaction
+    {
+        if (! in_array($sale->payment_method, ['cash', 'mixed'], true) || ! $this->features->cashRegister($sale->shop_owner_id)) {
+            return null; // feature off -> the sale is unaffected
+        }
+
+        $amount = $cashAmount ?? $sale->total_amount;
+        $register = $this->openRegisterFor($sale->branch_id, $userId);
+        if (! $register) {
+            throw ValidationException::withMessages([
+                'cash_register' => ['Open a cash register for this branch before recording a cash sale.'],
+            ]);
+        }
+
+        return $this->record($register, 'sale', (string) $amount, $userId, [
+            'sale_id' => $sale->id, 'description' => "Sale #{$sale->id}",
+        ]);
+    }
+
+    // Cash leaving the drawer for a refund or a voided cash sale.
+    public function recordCashRefund(int $shopId, int $branchId, string $amount, int $userId, array $extra): ?CashRegisterTransaction
+    {
+        if (! $this->features->cashRegister($shopId)) return null;
+        $register = $this->openRegisterFor($branchId, $userId);
+
+        return $register ? $this->record($register, 'refund', $amount, $userId, $extra) : null;
+    }
+
+    // Cash collected from a customer paying down their account.
+    public function recordCustomerCollection(int $shopId, int $branchId, string $amount, int $userId, array $extra): ?CashRegisterTransaction
+    {
+        if (! $this->features->cashRegister($shopId)) return null;
+        $register = $this->openRegisterFor($branchId, $userId);
+
+        return $register ? $this->record($register, 'adjustment', $amount, $userId, $extra) : null;
+    }
+
+    public function recordSaleVoid(Sale $sale, int $userId, string $reason): ?CashRegisterTransaction
+    {
+        // 'mixed' sales put their cash part in the drawer too, so they must come back out.
+        if (! in_array($sale->payment_method, ['cash', 'mixed'], true) || ! $this->features->cashRegister($sale->shop_owner_id)) {
+            return null;
+        }
+
+        $original = CashRegisterTransaction::where('sale_id', $sale->id)
+            ->where('transaction_type', 'sale')->first();
+        if (! $original) return null;
+
+        $register = $this->openRegisterFor((int) $sale->branch_id, $userId);
+        if (! $register) return null; // no open drawer: owner can fix it with an adjustment
+
+        return $this->record($register, 'refund', ltrim((string) $original->amount, '-'), $userId, [
+            'sale_id'     => $sale->id,
+            'description' => Str::limit("Void of sale #{$sale->id}: {$reason}", 250),
+        ]);
+    }
+}
+
+
+============================================================
+FILE: app/Services/SalesWorkflowService.php
+============================================================
+<?php
+
+namespace App\Services;
+
+use App\Models\SalesWorkflow;
+use Illuminate\Validation\ValidationException;
+
+class SalesWorkflowService
+{
+    public const DEFAULT_RULES = [
+        'customer_mode'           => 'optional',   // hidden | optional | required
+        'allow_discount'          => true,
+        'max_discount_percent'    => null,         // null = no cap
+        'allowed_payment_methods' => ['cash', 'card', 'mobile_wallet', 'bank_transfer'],
+        'allow_partial'           => false,
+        'allow_credit'            => false,
+        'allow_alternate_units'   => false,
+    ];
+
+    public static function withDefaults(?array $rules): array
+    {
+        return array_merge(self::DEFAULT_RULES, $rules ?? []);
+    }
+
+    /** Explicit profile > branch default > shop default > built-in Standard. */
+    public function resolve(int $shopId, ?int $branchId, ?int $profileId = null): array
+    {
+        $base = SalesWorkflow::where('shop_owner_id', $shopId)->where('is_active', true)
+            ->where(fn ($q) => $q->whereNull('branch_id')->orWhere('branch_id', $branchId));
+
+        if ($profileId) {
+            $wf = (clone $base)->find($profileId);
+            if (! $wf) {
+                throw ValidationException::withMessages(['workflow_id' => ['That sales flow is not available.']]);
+            }
+        } else {
+            $wf = (clone $base)->where('is_default', true)->orderByRaw('branch_id is null')->first();
+        }
+
+        return [
+            'id'      => $wf?->id,
+            'version' => $wf?->version ?? 0,
+            'name'    => $wf?->name ?? 'Standard',
+            'rules'   => self::withDefaults($wf?->rules),
+        ];
+    }
+
+    /** Server-side enforcement. The POS UI only mirrors this. */
+    public function assertSale(array $wf, array $ctx): void
+    {
+        $r = $wf['rules'];
+        $e = [];
+        $hasCustomer = ! empty($ctx['customer_id']);
+
+        if ($r['customer_mode'] === 'required' && ! $hasCustomer) {
+            $e['customer_id'] = ['This sales flow requires a customer.'];
+        } elseif ($r['customer_mode'] === 'hidden' && $hasCustomer) {
+            $e['customer_id'] = ['This sales flow does not use customers.'];
+        }
+
+        if (bccomp($ctx['discount'], '0', 2) > 0) {
+            if (! $r['allow_discount']) {
+                $e['discount_amount'] = ['Discounts are not allowed in this sales flow.'];
+            } elseif ($r['max_discount_percent'] !== null && bccomp($ctx['subtotal'], '0', 2) > 0) {
+                $pct = bcmul(bcdiv($ctx['discount'], $ctx['subtotal'], 6), '100', 2);
+                if (bccomp($pct, (string) $r['max_discount_percent'], 2) > 0) {
+                    $e['discount_amount'] = ["Discount cannot exceed {$r['max_discount_percent']}% in this sales flow."];
+                }
+            }
+        }
+
+        foreach ($ctx['payment_methods'] as $m) {
+            $walletMethod = in_array($m, ['kbzpay', 'wavepay', 'aya_pay', 'cb_pay', 'uab_pay', 'ok_dollar', 'other_wallet'], true);
+            $isAllowed = in_array($m, $r['allowed_payment_methods'], true)
+                || ($walletMethod && in_array('mobile_wallet', $r['allowed_payment_methods'], true));
+            if (! $isAllowed) {
+                $e['payments'] = ["Payment method \"{$m}\" is not allowed in this sales flow."];
+                break;
+            }
+        }
+
+        if (bccomp($ctx['paid'], $ctx['total'], 2) < 0) {
+            $nothingPaid = bccomp($ctx['paid'], '0', 2) === 0;
+            // A shop that allows full credit can also take a deposit.
+            $allowed = $nothingPaid ? $r['allow_credit'] : ($r['allow_partial'] || $r['allow_credit']);
+            if (! $allowed) {
+                $e['payments'] = ['Payment amount must cover the sale total.'];   // today's message, unchanged
+            } elseif (! $hasCustomer) {
+                $e['customer_id'] = ['Select a customer to leave a balance due.'];
+            }
+        }
+
+        if ($e) {
+            throw ValidationException::withMessages($e);
+        }
+    }
+}
+
+
+============================================================
+FILE: app/Services/CustomerLedgerService.php
+============================================================
+<?php
+
+namespace App\Services;
+
+use App\Models\Customer;
+use App\Models\CustomerPayment;
+use App\Models\CustomerLedgerEntry;
+use App\Models\Sale;
+
+class CustomerLedgerService
+{
+    /** Debit the full sale, credit what was paid now, so the ledger reconciles with sale_payments. */
+    public function recordSale(Sale $sale, int $customerId, string $total, string $paidNet, int $userId): void
+    {
+        // Lock the customer row so concurrent sales serialize.
+        Customer::where('shop_owner_id', $sale->shop_owner_id)->lockForUpdate()->findOrFail($customerId);
+
+        $base = [
+            'shop_owner_id' => $sale->shop_owner_id, 'branch_id' => $sale->branch_id,
+            'customer_id' => $customerId, 'sale_id' => $sale->id, 'created_by' => $userId,
+        ];
+        CustomerLedgerEntry::create($base + ['type' => 'sale', 'amount' => $total]);
+        if (bccomp($paidNet, '0', 2) > 0) {
+            CustomerLedgerEntry::create($base + ['type' => 'payment', 'amount' => bcmul($paidNet, '-1', 2)]);
+        }
+    }
+
+    public function reverseSale(Sale $sale, int $userId): void
+    {
+        $outstanding = (string) $sale->amount_due;
+        if (bccomp($outstanding, '0', 2) <= 0) return;
+
+        CustomerLedgerEntry::create([
+            'shop_owner_id' => $sale->shop_owner_id, 'branch_id' => $sale->branch_id,
+            'customer_id' => $sale->customer_id, 'sale_id' => $sale->id,
+            'type' => 'reversal', 'amount' => bcmul($outstanding, '-1', 2), 'created_by' => $userId,
+        ]);
+    }
+
+    public function recordPayment(CustomerPayment $p, int $userId): void
+    {
+        CustomerLedgerEntry::create([
+            'shop_owner_id' => $p->shop_owner_id, 'branch_id' => $p->branch_id,
+            'customer_id' => $p->customer_id, 'customer_payment_id' => $p->id,
+            'type' => 'payment', 'amount' => bcmul((string) $p->amount, '-1', 2), 'created_by' => $userId,
+        ]);
+    }
+
+    public function recordReturnOffset(Sale $sale, int $refundId, string $amount, int $userId): void
+    {
+        CustomerLedgerEntry::create([
+            'shop_owner_id' => $sale->shop_owner_id, 'branch_id' => $sale->branch_id,
+            'customer_id' => $sale->customer_id, 'sale_id' => $sale->id, 'refund_id' => $refundId,
+            'type' => 'return', 'amount' => bcmul($amount, '-1', 2), 'created_by' => $userId,
+        ]);
+    }
+
+    public function balance(int $shopId, int $customerId): string
+    {
+        return (string) CustomerLedgerEntry::where('shop_owner_id', $shopId)
+            ->where('customer_id', $customerId)->sum('amount');
+    }
+}
+
+
+============================================================
+NOTES
+- Returns/refunds live in ProductReturnController + RefundController (feature:returns middleware).
+- Bundle sales expand via BundleSaleService (called inside SaleItemService).
+- Stock deduction goes through ProductStockService / InventoryMovementService inside the DB transaction.

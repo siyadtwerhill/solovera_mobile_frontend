@@ -1,0 +1,862 @@
+SUBSCRIPTION & BILLING — BACKEND CODE (ShopHelper Laravel)
+Generated 2026-12-14
+
+=== ROUTES (routes/api.php excerpts) ===
+// Shop-owner subscription management (auth:sanctum + active)
+Route::get('/subscription', [SubscriptionController::class, 'show']);
+Route::get('/subscription/payments', [SubscriptionController::class, 'history']);
+Route::post('/subscription/initiate', [SubscriptionController::class, 'initiate']);
+Route::post('/subscription/payments/{payment}/proof', [SubscriptionController::class, 'uploadProof']);
+Route::post('/subscription/downgrade', [SubscriptionController::class, 'scheduleDowngrade']);
+
+// Superadmin: plans
+Route::get('/admin/plans', [PlanController::class, 'index']);
+Route::post('/admin/plans', [PlanController::class, 'store']);
+Route::get('/admin/plans/{plan}', [PlanController::class, 'show']);
+Route::put('/admin/plans/{plan}', [PlanController::class, 'update']);
+Route::delete('/admin/plans/{plan}', [PlanController::class, 'destroy']);
+
+// Superadmin: subscriptions + payments
+Route::get('/admin/subscriptions', [AdminSubscriptionController::class, 'index']);
+Route::get('/admin/subscriptions/{subscription}', [AdminSubscriptionController::class, 'show']);
+Route::put('/admin/subscriptions/{subscription}/plan', [AdminSubscriptionController::class, 'changePlan']);
+Route::post('/admin/subscriptions/{subscription}/extend-trial', [AdminSubscriptionController::class, 'extendTrial']);
+Route::post('/admin/subscriptions/{subscription}/cancel', [AdminSubscriptionController::class, 'cancel']);
+Route::get('/admin/payments', [PaymentController::class, 'index']);
+Route::get('/admin/payments/{payment}', [PaymentController::class, 'show']);
+Route::post('/admin/payments/{payment}/approve', [PaymentController::class, 'approve']);
+Route::post('/admin/payments/{payment}/reject', [PaymentController::class, 'reject']);
+
+
+============================================================
+FILE: app/Http/Controllers/SubscriptionController.php
+============================================================
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Payment;
+use App\Models\Plan;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Storage;
+
+class SubscriptionController extends Controller
+{
+    private function shop(Request $request)
+    {
+        abort_unless($request->user()->isShopOwner(), 403, 'Only the shop owner can manage subscriptions.');
+
+        return $request->user()->shopOwner;
+    }
+
+    public function show(Request $request)
+    {
+        $shop = $this->shop($request);
+
+        return response()->json([
+            'subscription' => $shop->subscription()->with(['plan', 'pendingPlan'])->first(),
+            'plans' => Plan::where('is_active', true)->where('scope', 'all')->orderBy('sort_order')->get(),
+            'pending_payment' => Payment::where('shop_owner_id', $shop->id)
+                ->where('status', 'pending_verification')
+                ->latest()
+                ->first(),
+            'current_plan' => $shop->plan,
+        ]);
+    }
+
+    public function history(Request $request)
+    {
+        $shop = $this->shop($request);
+
+        return response()->json([
+            'payments' => Payment::where('shop_owner_id', $shop->id)->with('plan')->latest()->paginate(15),
+        ]);
+    }
+
+    /**
+     * Step 1 of the flow: shop owner picks a plan, we generate a
+     * reference code and show them where to send money. No proof
+     * uploaded yet — that's a separate step so they can come back
+     * to it after making the transfer.
+     */
+    public function initiate(Request $request)
+    {
+        $shop = $this->shop($request);
+
+        $data = $request->validate([
+            'plan_id' => 'required|exists:plans,id',
+            'method' => 'required|in:bank_transfer,kbz_pay,wave_pay,other',
+        ]);
+
+        // Block a second pending payment while one is already open —
+        // avoids duplicate reference codes floating around for one shop.
+        $existing = Payment::where('shop_owner_id', $shop->id)
+            ->where('status', 'pending_verification')
+            ->first();
+
+        if ($existing) {
+            return response()->json([
+                'message' => 'You already have a payment awaiting verification.',
+                'payment' => $existing,
+            ], 422);
+        }
+
+        $plan = Plan::findOrFail($data['plan_id']);
+        abort_if($plan->scope !== 'all', 422, 'This plan is assigned directly to a shop and cannot be purchased here.');
+
+        $payment = Payment::create([
+            'shop_owner_id' => $shop->id,
+            'plan_id' => $plan->id,
+            'amount' => $plan->price_monthly,
+            'method' => $data['method'],
+            'reference_code' => Payment::generateReferenceCode(),
+            'status' => 'pending_verification',
+            'expires_at' => now()->addHours(48),
+        ]);
+
+        return response()->json(['payment' => $payment], 201);
+    }
+
+    /**
+     * Step 2: shop owner uploads proof after making the transfer.
+     */
+    public function uploadProof(Request $request, Payment $payment)
+    {
+        $shop = $this->shop($request);
+        abort_if($payment->shop_owner_id !== $shop->id, 403);
+        abort_if(!$payment->isPending(), 422, 'This payment is no longer pending.');
+
+        $request->validate(['proof' => 'required|image|max:4096']);
+
+        if ($payment->proof_path) {
+            Storage::disk('public')->delete($payment->proof_path);
+        }
+
+        $path = $request->file('proof')->store('payment-proofs', 'public');
+        $payment->update(['proof_path' => $path]);
+
+        return response()->json(['message' => 'Proof uploaded. Awaiting verification.', 'payment' => $payment]);
+    }
+
+    /**
+     * Downgrade — no money involved, so it never touches Payment.
+     * Takes effect at the end of the current billing period instead
+     * of immediately, so the shop keeps what they already paid for.
+     */
+    public function scheduleDowngrade(Request $request)
+    {
+        $shop = $this->shop($request);
+        $subscription = $shop->subscription;
+
+        $data = $request->validate(['plan_id' => 'required|exists:plans,id']);
+
+        $targetPlan = Plan::findOrFail($data['plan_id']);
+        abort_if($targetPlan->scope !== 'all', 422, 'This plan is assigned directly to a shop.');
+        if ($targetPlan->price_monthly >= $subscription->plan->price_monthly) {
+            return response()->json(['message' => 'Use the upgrade flow for this plan change.'], 422);
+        }
+
+        $subscription->update(['pending_plan_id' => $targetPlan->id]);
+
+        return response()->json([
+            'message' => "Downgrade to {$targetPlan->name} scheduled for " . $subscription->current_period_end->toDateString(),
+        ]);
+    }
+}
+
+
+============================================================
+FILE: app/Http/Controllers/Admin/SubscriptionController.php
+============================================================
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+use App\Http\Controllers\Controller;
+use App\Models\Plan;
+use App\Models\Subscription;
+use App\Models\SubscriptionChange;
+use App\Services\BranchModeService;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+
+class SubscriptionController extends Controller
+{
+    public function index(Request $request)
+    {
+        $query = $this->currentSubscriptions()->with(['shopOwner', 'plan']);
+
+        if ($request->filled('status')) {
+            $query->where('status', $request->status);
+        }
+        if ($request->filled('plan_id')) {
+            $query->where('plan_id', $request->plan_id);
+        }
+        if ($request->filled('search')) {
+            $term = $request->search;
+            $query->whereHas('shopOwner', fn ($q) => $q->where('shop_name', 'like', "%{$term}%"));
+        }
+
+        $subscriptions = $query->latest()->paginate(20);
+
+        return response()->json([
+            'subscriptions' => $subscriptions,
+            'stats' => [
+                'active_count' => $this->currentSubscriptions()->where('subscriptions.status', 'active')->count(),
+                'mrr' => $this->currentSubscriptions()->where('subscriptions.status', 'active')->join('plans', 'plans.id', '=', 'subscriptions.plan_id')->sum('plans.price_monthly'),
+                'trialing_count' => $this->currentSubscriptions()->where('subscriptions.status', 'trialing')->count(),
+                'at_risk_count' => $this->currentSubscriptions()->where('subscriptions.status', 'past_due')
+                    ->orWhere(fn ($q) => $q->where('subscriptions.current_period_end', '<=', now()->addDays(7))->whereNotIn('subscriptions.status', ['cancelled', 'expired']))
+                    ->count(),
+                'expired_this_month' => $this->currentSubscriptions()->where('subscriptions.status', 'expired')
+                    ->whereMonth('subscriptions.expired_at', now()->month)
+                    ->whereYear('subscriptions.expired_at', now()->year)
+                    ->count(),
+            ],
+        ]);
+    }
+
+    private function currentSubscriptions()
+    {
+        $latestIds = Subscription::selectRaw('MAX(subscriptions.id)')->groupBy('subscriptions.shop_owner_id');
+
+        return Subscription::whereIn('subscriptions.id', $latestIds);
+    }
+
+    public function show(Subscription $subscription)
+    {
+        return response()->json([
+            'subscription' => $subscription->load(['shopOwner', 'plan', 'changes.fromPlan', 'changes.toPlan', 'changes.changedBy']),
+        ]);
+    }
+
+    public function changePlan(Request $request, Subscription $subscription)
+    {
+        $data = $request->validate([
+            'plan_id' => 'required|exists:plans,id',
+            'reason' => 'nullable|string|max:255',
+        ]);
+
+        DB::transaction(function () use ($subscription, $data, $request) {
+            $subscription = $subscription->newQuery()->whereKey($subscription->id)->lockForUpdate()->firstOrFail();
+            $shop = $subscription->shopOwner()->lockForUpdate()->firstOrFail();
+            $fromPlanId = $subscription->plan_id;
+
+            $subscription->update(['plan_id' => $data['plan_id']]);
+            $shop->update(['plan_id' => $data['plan_id']]);
+
+            SubscriptionChange::create([
+                'subscription_id' => $subscription->id,
+                'from_plan_id' => $fromPlanId,
+                'to_plan_id' => $data['plan_id'],
+                'changed_by_user_id' => $request->user()->id,
+                'reason' => $data['reason'] ?? null,
+            ]);
+
+            app(BranchModeService::class)->ensureInitialBranch($shop->fresh('plan'));
+        });
+
+        return response()->json(['message' => 'Plan changed.', 'subscription' => $subscription->fresh('plan')]);
+    }
+
+    public function extendTrial(Request $request, Subscription $subscription)
+    {
+        $data = $request->validate(['days' => 'required|integer|min:1|max:90']);
+
+        $base = $subscription->trial_ends_at && $subscription->trial_ends_at->isFuture()
+            ? $subscription->trial_ends_at
+            : now();
+
+        $subscription->update(['trial_ends_at' => $base->addDays($data['days'])]);
+
+        return response()->json(['message' => 'Trial extended.', 'subscription' => $subscription]);
+    }
+
+    public function cancel(Subscription $subscription)
+    {
+        $subscription->update(['status' => 'cancelled', 'cancelled_at' => now()]);
+
+        return response()->json(['message' => 'Subscription cancelled.', 'subscription' => $subscription]);
+    }
+}
+
+
+============================================================
+FILE: app/Http/Controllers/Admin/PlanController.php
+============================================================
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+use App\Http\Controllers\Controller;
+use App\Models\Module;
+use App\Models\Plan;
+use App\Models\ShopOwner;
+use App\Models\Subscription;
+use App\Models\SubscriptionChange;
+use App\Services\BranchModeService;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Http\Request;
+
+class PlanController extends Controller
+{
+    public function index()
+    {
+        return response()->json([
+            'plans' => Plan::with('specificShop:id,shop_name')->withCount('modules')->orderBy('sort_order')->get(),
+        ]);
+    }
+
+    public function store(Request $request)
+    {
+        $data = $this->validateData($request);
+
+        $plan = DB::transaction(function () use ($data, $request) {
+            $plan = Plan::create(collect($data)->except(['module_ids', 'subscription_months'])->toArray());
+            $plan->modules()->sync($data['module_ids'] ?? []);
+
+            if ($plan->scope === 'specific') {
+                $this->assignSpecificPlan($plan, $request->user()->id, $data['subscription_months']);
+            }
+
+            return $plan;
+        });
+
+        return response()->json(['plan' => $plan->load('modules:id', 'specificShop:id,shop_name'), 'message' => 'Plan created.'], 201);
+    }
+
+    public function show(Plan $plan)
+    {
+        return response()->json([
+            'plan' => $plan->load('modules:id', 'specificShop:id,shop_name'),
+            'modules' => Module::where('is_active', true)->orderBy('sort_order')->get(),
+        ]);
+    }
+
+    public function update(Request $request, Plan $plan)
+    {
+        $data = $this->validateData($request, $plan->id);
+
+        if ($data['scope'] !== $plan->scope || (int) ($data['shop_owner_id'] ?? 0) !== (int) ($plan->shop_owner_id ?? 0)) {
+            return response()->json(['message' => 'Plan availability cannot be changed after creation. Create a new plan to change its audience.'], 422);
+        }
+
+        DB::transaction(function () use ($plan, $data) {
+            $plan->update(collect($data)->except(['module_ids', 'subscription_months'])->toArray());
+            $plan->modules()->sync($data['module_ids'] ?? []);
+
+            $shops = ShopOwner::where('plan_id', $plan->id)->lockForUpdate()->get();
+            foreach ($shops as $shop) {
+                app(BranchModeService::class)->ensureInitialBranch($shop->fresh('plan'));
+            }
+        });
+
+        return response()->json(['plan' => $plan->load('modules:id', 'specificShop:id,shop_name'), 'message' => 'Plan updated.']);
+    }
+
+    public function destroy(Request $request, Plan $plan)
+    {
+        $result = DB::transaction(function () use ($request, $plan) {
+            $plan = Plan::whereKey($plan->id)->lockForUpdate()->firstOrFail();
+            $shopIds = ShopOwner::where('plan_id', $plan->id)->pluck('id')
+                ->merge(Subscription::where('plan_id', $plan->id)->pluck('shop_owner_id'))
+                ->unique()
+                ->values();
+            $shops = ShopOwner::whereIn('id', $shopIds)->lockForUpdate()->get();
+
+            if ($shops->contains(fn (ShopOwner $shop) => $shop->is_active)) {
+                return ['error' => 'Cannot delete a plan assigned to active shops. Suspend or reassign those shops first.'];
+            }
+
+            $freePlan = $shops->isEmpty() ? null : Plan::where('slug', 'free')
+                ->where('is_active', true)
+                ->where('id', '!=', $plan->id)
+                ->first();
+
+            if ($shops->isNotEmpty() && ! $freePlan) {
+                return ['error' => 'Cannot delete this plan because no active Free plan is available for suspended shops.'];
+            }
+
+            foreach ($shops as $shop) {
+                $currentSubscription = $shop->subscription()->lockForUpdate()->first();
+                $needsFallback = $shop->plan_id === $plan->id || $currentSubscription?->plan_id === $plan->id;
+
+                if ($needsFallback) {
+                    $fromPlanId = $currentSubscription?->plan_id ?? $shop->plan_id;
+                    $shop->update(['plan_id' => $freePlan->id]);
+
+                    if ($currentSubscription) {
+                        $currentSubscription->update([
+                            'plan_id' => $freePlan->id,
+                            'status' => 'active',
+                            'trial_ends_at' => null,
+                            'current_period_end' => null,
+                            'cancelled_at' => null,
+                            'expired_at' => null,
+                            'pending_plan_id' => null,
+                        ]);
+
+                        if ($fromPlanId !== $freePlan->id) {
+                            SubscriptionChange::create([
+                                'subscription_id' => $currentSubscription->id,
+                                'from_plan_id' => $fromPlanId,
+                                'to_plan_id' => $freePlan->id,
+                                'changed_by_user_id' => $request->user()->id,
+                                'reason' => 'Suspended shop moved to Free because its plan was deleted.',
+                            ]);
+                        }
+                    }
+                }
+
+                // Old subscription rows can also reference the plan and must be detached before deletion.
+                Subscription::where('shop_owner_id', $shop->id)
+                    ->where('plan_id', $plan->id)
+                    ->update(['plan_id' => $freePlan->id]);
+            }
+
+            $plan->delete();
+
+            return null;
+        });
+
+        if ($result) {
+            return response()->json(['message' => $result['error']], 422);
+        }
+
+        return response()->json(['message' => 'Plan deleted.']);
+    }
+
+    private function validateData(Request $request, ?int $planId = null): array
+    {
+        $plan = $planId ? Plan::findOrFail($planId) : null;
+        $request->merge([
+            'scope' => $request->input('scope', $plan?->scope ?? 'all'),
+            'shop_owner_id' => $request->input('shop_owner_id', $plan?->shop_owner_id),
+            'subscription_months' => $request->input('subscription_months'),
+        ]);
+
+        $slugRule = $planId
+            ? "required|string|max:255|unique:plans,slug,{$planId}"
+            : 'required|string|max:255|unique:plans';
+
+        $data = $request->validate([
+            'name' => 'required|string|max:255',
+            'slug' => $slugRule,
+            'scope' => 'required|in:all,specific',
+            'shop_owner_id' => 'nullable|required_if:scope,specific|exists:shop_owners,id',
+            'subscription_months' => 'nullable|required_if:scope,specific|integer|min:1|max:120',
+            'description' => 'nullable|string',
+            'price_monthly' => 'required|integer|min:0',
+            'max_staff' => 'nullable|integer|min:1',
+            'max_branches' => 'nullable|integer|min:1',
+            'max_products' => 'nullable|integer|min:1',
+            'is_active' => 'boolean',
+            'module_ids' => 'array',
+            'module_ids.*' => 'exists:modules,id',
+        ]);
+
+        if ($data['scope'] === 'all') $data['shop_owner_id'] = null;
+
+        return $data;
+    }
+
+    private function assignSpecificPlan(Plan $plan, int $adminId, int $months): void
+    {
+        $shop = ShopOwner::lockForUpdate()->findOrFail($plan->shop_owner_id);
+        $subscription = $shop->subscription;
+        $fromPlanId = $subscription?->plan_id ?? $shop->plan_id;
+        $periodEnd = now()->addMonthsNoOverflow($months);
+
+        if ($subscription) {
+            $subscription->update([
+                'plan_id' => $plan->id,
+                'status' => 'active',
+                'trial_ends_at' => null,
+                'current_period_end' => $periodEnd,
+                'cancelled_at' => null,
+                'expired_at' => null,
+                'pending_plan_id' => null,
+            ]);
+        } else {
+            $subscription = Subscription::create([
+                'shop_owner_id' => $shop->id,
+                'plan_id' => $plan->id,
+                'status' => 'active',
+                'current_period_end' => $periodEnd,
+            ]);
+        }
+
+        $shop->update(['plan_id' => $plan->id]);
+        app(BranchModeService::class)->ensureInitialBranch($shop->fresh('plan'));
+
+        if ($fromPlanId !== $plan->id) {
+            SubscriptionChange::create([
+                'subscription_id' => $subscription->id,
+                'from_plan_id' => $fromPlanId,
+                'to_plan_id' => $plan->id,
+                'changed_by_user_id' => $adminId,
+                'reason' => 'Specific plan assigned by admin.',
+            ]);
+        }
+    }
+}
+
+
+============================================================
+FILE: app/Http/Controllers/Admin/PaymentController.php
+============================================================
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+use App\Http\Controllers\Controller;
+use App\Models\Payment;
+use App\Models\Subscription;
+use App\Models\SubscriptionChange;
+use App\Services\BranchModeService;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+
+class PaymentController extends Controller
+{
+    public function index(Request $request)
+    {
+        $query = Payment::with(['shopOwner', 'plan']);
+
+        if ($request->filled('status')) {
+            $query->where('status', $request->status);
+        } else {
+            $query->where('status', 'pending_verification'); // default: the queue
+        }
+
+        return response()->json([
+            'payments' => $query->oldest()->paginate(20),
+            'pending_count' => Payment::where('status', 'pending_verification')->count(),
+        ]);
+    }
+
+    public function show(Payment $payment)
+    {
+        return response()->json(['payment' => $payment->load(['shopOwner.subscription.plan', 'plan'])]);
+    }
+
+    public function approve(Request $request, Payment $payment)
+    {
+        abort_if(!$payment->isPending(), 422, 'This payment has already been processed.');
+
+        $payment = DB::transaction(function () use ($request, $payment) {
+            $payment->update([
+                'status' => 'approved',
+                'verified_by_user_id' => $request->user()->id,
+                'verified_at' => now(),
+            ]);
+
+            $shop = $payment->shopOwner;
+            abort_if(!$shop, 422, 'This payment is not linked to a shop.');
+
+            $subscription = $shop->subscription;
+            $fromPlanId = $subscription?->plan_id;
+
+            if ($subscription) {
+                $subscription->update([
+                    'plan_id' => $payment->plan_id,
+                    'status' => 'active',
+                    'current_period_end' => now()->addMonth(),
+                    'pending_plan_id' => null, // clear any scheduled downgrade: they just paid for a different plan
+                ]);
+            } else {
+                $subscription = Subscription::create([
+                    'shop_owner_id' => $shop->id,
+                    'plan_id' => $payment->plan_id,
+                    'status' => 'active',
+                    'current_period_end' => now()->addMonth(),
+                ]);
+            }
+
+            $shop->update(['plan_id' => $payment->plan_id]);
+            app(BranchModeService::class)->ensureInitialBranch($shop->fresh('plan'));
+
+            SubscriptionChange::create([
+                'subscription_id' => $subscription->id,
+                'from_plan_id' => $fromPlanId,
+                'to_plan_id' => $payment->plan_id,
+                'changed_by_user_id' => $request->user()->id,
+                'reason' => "Payment approved (ref: {$payment->reference_code})",
+            ]);
+
+            return $payment->fresh(['shopOwner.subscription.plan', 'plan', 'verifiedBy']);
+        });
+
+        // Notification::send($payment->shopOwner->user, new PaymentApprovedNotification($payment));
+
+        return response()->json(['message' => 'Payment approved. Subscription updated.', 'payment' => $payment]);
+    }
+
+    public function reject(Request $request, Payment $payment)
+    {
+        abort_if(!$payment->isPending(), 422, 'This payment has already been processed.');
+
+        $data = $request->validate(['rejection_reason' => 'required|string|max:255']);
+
+        $payment->update([
+            'status' => 'rejected',
+            'verified_by_user_id' => $request->user()->id,
+            'verified_at' => now(),
+            'rejection_reason' => $data['rejection_reason'],
+        ]);
+
+        // Notification::send($payment->shopOwner->user, new PaymentRejectedNotification($payment));
+
+        return response()->json(['message' => 'Payment rejected.', 'payment' => $payment]);
+    }
+}
+
+
+============================================================
+FILE: app/Models/Subscription.php
+============================================================
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+
+class Subscription extends Model
+{
+    protected $fillable = [
+        'shop_owner_id', 'plan_id', 'status',
+        'trial_ends_at', 'current_period_end', 'cancelled_at', 'expired_at', 'pending_plan_id',
+    ];
+
+    protected $casts = [
+        'trial_ends_at' => 'datetime',
+        'current_period_end' => 'datetime',
+        'cancelled_at' => 'datetime',
+        'expired_at' => 'datetime',
+    ];
+
+    public function shopOwner(): BelongsTo
+    {
+        return $this->belongsTo(ShopOwner::class);
+    }
+
+    public function plan(): BelongsTo
+    {
+        return $this->belongsTo(Plan::class);
+    }
+
+    public function changes(): HasMany
+    {
+        return $this->hasMany(SubscriptionChange::class);
+    }
+
+    public function pendingPlan(): BelongsTo
+    {
+        return $this->belongsTo(Plan::class, 'pending_plan_id');
+    }
+
+    public function isExpiringSoon(int $days = 7): bool
+    {
+        return $this->current_period_end
+            && $this->current_period_end->isFuture()
+            && $this->current_period_end->diffInDays(now()) <= $days
+            && !in_array($this->status, ['cancelled', 'expired']);
+    }
+
+    public function daysExpired(): ?int
+    {
+        return $this->expired_at?->diffInDays(now());
+    }
+}
+
+
+============================================================
+FILE: app/Models/SubscriptionChange.php
+============================================================
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+
+class SubscriptionChange extends Model
+{
+    protected $fillable = ['subscription_id', 'from_plan_id', 'to_plan_id', 'changed_by_user_id', 'reason'];
+
+    public function subscription(): BelongsTo { return $this->belongsTo(Subscription::class); }
+    public function fromPlan(): BelongsTo { return $this->belongsTo(Plan::class, 'from_plan_id'); }
+    public function toPlan(): BelongsTo { return $this->belongsTo(Plan::class, 'to_plan_id'); }
+    public function changedBy(): BelongsTo { return $this->belongsTo(User::class, 'changed_by_user_id'); }
+}
+
+
+============================================================
+FILE: app/Models/Payment.php
+============================================================
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
+
+class Payment extends Model
+{
+    protected $fillable = [
+        'shop_owner_id', 'plan_id', 'amount', 'method',
+        'reference_code', 'proof_path', 'status',
+        'verified_by_user_id', 'verified_at', 'rejection_reason', 'expires_at',
+    ];
+
+    protected $casts = [
+        'verified_at' => 'datetime',
+        'expires_at' => 'datetime',
+    ];
+
+    protected $appends = ['proof_url'];
+
+    public function shopOwner(): BelongsTo
+    {
+        return $this->belongsTo(ShopOwner::class);
+    }
+
+    public function plan(): BelongsTo
+    {
+        return $this->belongsTo(Plan::class);
+    }
+
+    public function verifiedBy(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'verified_by_user_id');
+    }
+
+    public function getProofUrlAttribute(): ?string
+    {
+        return $this->proof_path ? asset('storage/' . $this->proof_path) : null;
+    }
+
+    public static function generateReferenceCode(): string
+    {
+        do {
+            $code = 'SP-' . strtoupper(Str::random(5));
+        } while (static::where('reference_code', $code)->exists());
+
+        return $code;
+    }
+
+    public function isPending(): bool
+    {
+        return $this->status === 'pending_verification';
+    }
+}
+
+
+============================================================
+FILE: app/Models/Plan.php
+============================================================
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+
+class Plan extends Model
+{
+    protected $fillable = ['name', 'slug', 'description', 'scope', 'shop_owner_id', 'price_monthly', 'max_staff', 'max_branches', 'max_products', 'is_active', 'sort_order'];
+    protected $casts = ['is_active' => 'boolean'];
+
+    public function modules(): BelongsToMany
+    {
+        return $this->belongsToMany(Module::class);
+    }
+
+    public function hasModule(string $slug): bool
+    {
+        return $this->modules()->where('slug', $slug)->exists();
+    }
+
+    public function shopOwners()
+    {
+        return $this->hasMany(ShopOwner::class);
+    }
+
+    public function specificShop(): BelongsTo
+    {
+        return $this->belongsTo(ShopOwner::class, 'shop_owner_id');
+    }
+}
+
+
+============================================================
+FILE: app/Console/Commands/ExpireSubscriptions.php
+============================================================
+<?php
+
+namespace App\Console\Commands;
+
+use App\Models\Subscription;
+use Illuminate\Console\Command;
+
+class ExpireSubscriptions extends Command
+{
+    protected $signature = 'subscriptions:expire';
+    protected $description = 'Expire subscriptions past their grace period';
+
+    public function handle(): void
+    {
+        $expired = Subscription::where('status', 'past_due')
+            ->where('current_period_end', '<', now()->subDays(3)) // 3-day grace period
+            ->get();
+
+        foreach ($expired as $subscription) {
+            $subscription->update(['status' => 'expired', 'expired_at' => now()]);
+        }
+
+        $this->info("Expired {$expired->count()} subscriptions.");
+    }
+}
+
+
+============================================================
+FILE: app/Console/Commands/ExpirePendingPayments.php
+============================================================
+<?php
+
+namespace App\Console\Commands;
+
+use App\Models\Payment;
+use Illuminate\Console\Command;
+
+class ExpirePendingPayments extends Command
+{
+    protected $signature = 'payments:expire';
+    protected $description = 'Expire payment requests left unverified past their window';
+
+    public function handle(): void
+    {
+        $count = Payment::where('status', 'pending_verification')
+            ->where('expires_at', '<', now())
+            ->update(['status' => 'expired']);
+
+        $this->info("Expired {$count} stale payment requests.");
+    }
+}
+
+
+============================================================
+NOTES
+- Shop owners: GET /subscription (current plan/status), GET /subscription/payments (history),
+  POST /subscription/initiate (start/renew -> creates pending Payment),
+  POST /subscription/payments/{id}/proof (upload payment screenshot),
+  POST /subscription/downgrade (schedule downgrade at period end).
+- Admin approves payments -> activates/renews subscription (see AdminPaymentController / SubscriptionController).
+- Plan modules gate features via ShopOwner::hasModule(); enforced by module: middleware and
+  per-controller checks (e.g. ReportsController). artisan commands expire pending payments/subscriptions.
