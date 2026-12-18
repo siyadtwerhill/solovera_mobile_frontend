@@ -1,11 +1,10 @@
-POS FRONTEND — WEB + MOBILE
-Generated 2026-12-14
-
+POS FRONTEND — web (shopPilot) + mobile (solvera-retail-mobile)
+Regenerated 2026-12-15 — includes POS parity patch, branch picker fix, sales flows screen.
 
 ============================================================
-WEB — shopPilot (React)
 FILE: shopPilot/src/shopAdmin/pages/PosPage.jsx
 ============================================================
+
 import { useState, useCallback, useMemo, useEffect, useRef } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import {
@@ -184,7 +183,7 @@ export default function PosPage() {
           const result = await apiService.completeSale(token, sale.payload);
           setApiUnavailable(false);
           await offlineSaleQueue.remove(sale.id);
-          setRecoveryMessage(`Recovered queued sale${result?.receipt?.number ? ` ${result.receipt.number}` : ` #${result?.id ?? ""}`}.`);
+          setRecoveryMessage(`Recovered queued sale${result?.receipt?.receipt_number ? ` ${result.receipt.receipt_number}` : ` #${result?.id ?? ""}`}.`);
         } catch (syncError) {
           if (syncError.status && syncError.status >= 400 && syncError.status < 500) {
             sale.status = "needs_attention";
@@ -1330,9 +1329,9 @@ export default function PosPage() {
 
 
 ============================================================
-WEB — components/hooks/utils used by PosPage
 FILE: shopPilot/src/shopAdmin/components/BarcodeScannerModal.jsx
 ============================================================
+
 import { useState, useEffect, useRef } from "react";
 import { X, Camera, Loader2 } from "lucide-react";
 import { Html5Qrcode, Html5QrcodeSupportedFormats } from "html5-qrcode";
@@ -1566,13 +1565,15 @@ export default function BarcodeScannerModal({ isOpen, onClose, onScan }) {
 
 
 ============================================================
-WEB — components/hooks/utils used by PosPage
 FILE: shopPilot/src/shopAdmin/components/BranchStockSelector.jsx
 ============================================================
+
 export default function BranchStockSelector({ inventoryBranch, allowAll = false, label = "Stock branch" }) {
   const { branches, branchId, setBranchId, loading, isFixed, error } = inventoryBranch;
 
-  if (!inventoryBranch.branchModeEnabled) return null;
+  // Show whenever the shop actually has multiple branches, even if the plan's
+  // branch mode flag is off (e.g. branches created before a downgrade).
+  if (!inventoryBranch.branchModeEnabled && branches.length <= 1) return null;
 
   if (isFixed) {
     return (
@@ -1602,9 +1603,9 @@ export default function BranchStockSelector({ inventoryBranch, allowAll = false,
 
 
 ============================================================
-WEB — components/hooks/utils used by PosPage
 FILE: shopPilot/src/shopAdmin/hooks/useInventoryBranch.js
 ============================================================
+
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import apiService from "../../services/api";
 import { useAuth } from "../../contexts/AuthContext";
@@ -1752,9 +1753,9 @@ export default function useInventoryBranch() {
 
 
 ============================================================
-WEB — offline sale support
 FILE: shopPilot/src/features/sales/offlineSaleQueue.js
 ============================================================
+
 const DB_NAME = "solvera-pos-recovery";
 const STORE = "sales";
 const CACHE = "pos-cache";
@@ -1796,9 +1797,9 @@ export const offlineSaleQueue = {
 
 
 ============================================================
-WEB — offline sale support
 FILE: shopPilot/src/features/sales/OfflineCatalogSync.jsx
 ============================================================
+
 import { useEffect, useState } from "react";
 import { Download, RefreshCw } from "lucide-react";
 import apiService from "../../services/api";
@@ -1845,9 +1846,9 @@ export default function OfflineCatalogSync({ owner, branchId, onSynced, hasSnaps
 
 
 ============================================================
-WEB — offline sale support
 FILE: shopPilot/src/features/sales/offlineModuleData.js
 ============================================================
+
 import { offlineSaleQueue } from "./offlineSaleQueue";
 
 const root = (owner, branchId) => `pos:${owner}:offline:${branchId || "all"}`;
@@ -1904,9 +1905,9 @@ export const offlineDataKey = (owner, branchId, type, id = "list") =>
 
 
 ============================================================
-WEB — components/hooks/utils used by PosPage
 FILE: shopPilot/src/utils/currency.js
 ============================================================
+
 import i18n from "../i18n/config";
 
 export function formatMMK(value, language = i18n.language) {
@@ -1942,9 +1943,9 @@ export function tenderTypeFromName(name) {
 
 
 ============================================================
-MOBILE — solvera-retail-mobile (React Native)
 FILE: solvera-retail-mobile/src/features/sales/PosScreen.js
 ============================================================
+
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Alert, Modal, Pressable, RefreshControl, ScrollView, Text, TextInput, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
@@ -1989,6 +1990,10 @@ function unitPriceOf(product, unit, variant) {
   return Number(variant?.selling_price ?? product?.bundle?.bundle_price ?? unit?.selling_price ?? product?.selling_price ?? product?.base_unit?.selling_price ?? 0);
 }
 
+const unitsFor = (product, rules) => sellableUnits(product).filter((u) => rules.allow_alternate_units || u.is_base);
+const overrideAllowed = (product, can) => product?.pricing_mode === "price_range" || (product?.pricing_mode === "negotiable" && can("negotiate-price"));
+const knownStock = (product, variant) => (product?.stock_mode === "from_variants" ? variant?.current_stock : product?.available_stock ?? product?.stock_snapshot?.available_stock) != null;
+
 function Page({ children }) { const theme = useTheme(); return <SafeAreaView edges={["top", "left", "right"]} style={{ flex: 1, backgroundColor: theme.page, paddingHorizontal: 16, paddingTop: 10 }}>{children}</SafeAreaView>; }
 function Card({ children, style }) { const theme = useTheme(); return <View style={[{ borderRadius: 16, borderWidth: 1, borderColor: theme.border, backgroundColor: theme.surface, padding: 13, marginBottom: 9 }, style]}>{children}</View>; }
 function Field({ label, value, onChangeText, placeholder, keyboardType = "default", multiline = false }) { const theme = useTheme(); return <View style={{ marginBottom: 10 }}><Text style={{ color: theme.textSoft, fontFamily: fontFamily.semibold, fontSize: 12, marginBottom: 5 }}>{label}</Text><TextInput value={value} onChangeText={onChangeText} placeholder={placeholder} placeholderTextColor={theme.muted} keyboardType={keyboardType} multiline={multiline} style={{ minHeight: multiline ? 72 : 42, textAlignVertical: multiline ? "top" : "center", borderRadius: 11, borderWidth: 1, borderColor: theme.border, backgroundColor: theme.field, paddingHorizontal: 11, paddingVertical: 8, color: theme.text, fontFamily: fontFamily.regular }} /></View>; }
@@ -2027,13 +2032,18 @@ function QtyInput({ quantity, onCommit, style }) {
 
 export function PosScreen() {
   const theme = useTheme();
-  const { token, user } = useAuth();
+  const { token, user, role } = useAuth();
   const { can } = usePermissions();
   const cart = useCart();
 
+  // Staff and branch heads sell from their assigned branch only, like the web POS.
+  const fixedBranchId = role === "branch_head" ? user?.branch?.id : user?.staff?.branch_id;
+  const isFixedBranch = Number(fixedBranchId) > 0;
+  const ownBranchId = isFixedBranch ? fixedBranchId : (user?.staff?.branch_id ?? user?.branch?.id ?? "");
+
   const [products, setProducts] = useState([]);
   const [branches, setBranches] = useState([]);
-  const [branchId, setBranchId] = useState(String(user?.staff?.branch_id ?? user?.branch?.id ?? ""));
+  const [branchId, setBranchId] = useState(String(ownBranchId));
   const [workflows, setWorkflows] = useState([]);
   const [workflowId, setWorkflowId] = useState("");
   const [accounts, setAccounts] = useState([]);
@@ -2066,38 +2076,37 @@ export function PosScreen() {
     if (!can("branches.view")) return [];
     try {
       const raw = await apiService.getBranches(token);
-      console.log("branches raw", JSON.stringify(raw)?.slice(0, 500));
-      return branchOptions(raw, user);
+      let list = branchOptions(raw, user);
+      if (isFixedBranch) list = list.filter((row) => String(row.id) === String(fixedBranchId));
+      return list;
     } catch { return []; }
-  }, [token, can, user]);
+  }, [token, can, user, isFixedBranch, fixedBranchId]);
 
   const load = useCallback(async (pull = false) => {
     if (pull) setRefreshing(true); else setLoading(true);
     setError("");
+    // Branches load independently so a product failure can't hide the picker.
+    const b = await loadBranches();
+    setBranches(b);
+    setBranchId((current) => {
+      if (current && b.some((row) => String(row.id) === current)) return current;
+      if (ownBranchId && b.some((row) => String(row.id) === String(ownBranchId))) return String(ownBranchId);
+      return String(b[0]?.id ?? ownBranchId ?? "");
+    });
     try {
-      const [p, b] = await Promise.all([
-        apiService.getProducts(token, { status: "active", include_units: 1, per_page: 100, branch_id: branchId || undefined, search: debouncedProductSearch.trim() || undefined }),
-        loadBranches(),
-      ]);
+      const p = await apiService.getProducts(token, { status: "active", include_units: 1, per_page: 100, branch_id: branchId || undefined, search: debouncedProductSearch.trim() || undefined });
       setProducts(rowsOf(p, "products"));
-      setBranches(b);
-      setBranchId((current) => {
-        if (current && b.some((row) => String(row.id) === current)) return current;
-        const own = String(user?.staff?.branch_id ?? user?.branch?.id ?? "");
-        if (own && b.some((row) => String(row.id) === own)) return own;
-        return String(b[0]?.id ?? own ?? "");
-      });
     } catch (e) {
       setError(e.message || "Couldn't load products.");
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [token, branchId, debouncedProductSearch, loadBranches, user]);
+  }, [token, branchId, debouncedProductSearch, loadBranches, user, ownBranchId]);
 
   useFocusEffect(useCallback(() => { load(); }, [load]));
 
-  useEffect(() => {
+  useFocusEffect(useCallback(() => {
     if (!branchId) return;
     let mounted = true;
     apiService.getPosWorkflows(token, branchId).then((rows) => {
@@ -2110,7 +2119,7 @@ export function PosScreen() {
       });
     }).catch(() => { if (mounted) setWorkflows([]); });
     return () => { mounted = false; };
-  }, [token, branchId]);
+  }, [token, branchId]));
 
   useEffect(() => {
     apiService.getBankAccounts(token).then((response) => setAccounts(rowsOf(response).filter((a) => a.is_active !== false))).catch(() => {});
@@ -2124,13 +2133,13 @@ export function PosScreen() {
   }, [token, checkoutOpen, rules.customer_mode, debouncedSearch]);
 
   const openPicker = async (product) => {
-    const units = sellableUnits(product);
+    const units = unitsFor(product, rules);
     if (!units.length) { setError(`${product.name} has no sellable unit.`); return; }
     const state = { product, units, variants: [], unitId: String(units.find((u) => u.is_base)?.id ?? units[0].id), variantId: "" };
     if (product.stock_mode === "from_variants") {
       setPickerBusy(true);
       try {
-        state.variants = rowsOf(await apiService.getVariants(token, product.id, branchId || undefined));
+        state.variants = rowsOf(await apiService.getVariants(token, product.id, branchId || undefined)).filter((v) => (v.status ?? "active") === "active");
         state.variantId = String(state.variants[0]?.id ?? "");
       } catch (e) {
         setPickerBusy(false);
@@ -2200,8 +2209,34 @@ export function PosScreen() {
     setCheckoutOpen(true);
   };
 
-  const discountValue = Math.max(0, num(discount));
-  const total = Math.max(0, Math.round((cart.subtotal - discountValue) * 100) / 100);
+  const [quotes, setQuotes] = useState({});
+  const pricing = cart.lines.map((line) => {
+    const quantity = cart.lines.filter((l) => l.product.id === line.product.id && l.unit.id === line.unit.id).reduce((sum, l) => sum + num(l.quantity), 0);
+    const requested = overrideAllowed(line.product, can) && line.requestedPrice !== "" && line.requestedPrice != null ? num(line.requestedPrice) : null;
+    return { line, quantity, requested, sig: [branchId, line.key, line.product.id, line.unit.id, line.variant?.id, quantity, requested].join("|") };
+  });
+  const pricingKey = pricing.map((p) => p.sig).join(";");
+  useEffect(() => {
+    if (!branchId) return;
+    const timer = setTimeout(() => {
+      pricing.forEach(({ line, quantity, requested, sig }) => {
+        if (quotes[sig]?.price != null || (line.product.pricing_mode === "negotiable" && requested == null)) return;
+        apiService.quotePrice(token, { product_id: line.product.id, unit_id: line.unit.id, variant_id: line.variant?.id ?? null, quantity, requested_price: requested, branch_id: Number(branchId) })
+          .then((q) => setQuotes((all) => ({ ...all, [sig]: { price: Number(q.price) } })))
+          .catch((e) => setQuotes((all) => ({ ...all, [sig]: { error: e.message || "Couldn't price this item." } })));
+      });
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [pricingKey, checkoutOpen, token]);
+  const priceOf = (line) => quotes[pricing.find((p) => p.line.key === line.key)?.sig]?.price ?? linePrice(line);
+  const subtotal = cart.lines.reduce((sum, line) => sum + priceOf(line) * num(line.quantity), 0);
+  const unpriced = pricing.find((p) => quotes[p.sig]?.price == null);
+  const short = pricing.find(({ line }) => knownStock(line.product, line.variant) && cart.lines
+    .filter((l) => l.product.id === line.product.id && l.variant?.id === line.variant?.id)
+    .reduce((sum, l) => sum + num(l.quantity) * Number(l.unit.conversion_factor ?? 1), 0) > availableStock(line.product, line.variant));
+
+  const discountValue = rules.allow_discount ? Math.max(0, num(discount)) : 0;
+  const total = Math.max(0, Math.round((subtotal - discountValue) * 100) / 100);
   const isSinglePayment = payments.length === 1;
   const effAmount = (p) => (isSinglePayment && p.amount === "" && !payLater ? total : num(p.amount));
   const paid = Math.round(payments.reduce((sum, p) => sum + effAmount(p), 0) * 100) / 100;
@@ -2214,6 +2249,11 @@ export function PosScreen() {
   const paymentsValid = total > 0 && (remaining === 0 || shortfallOk || payLater) && change <= cashPaid && (payLater || payments.every((p) => effAmount(p) > 0));
   const blockReason = !cart.lines.length ? "Add a product to start a sale."
     : !branchId ? "Choose a branch before completing a sale."
+    : unpriced ? quotes[unpriced.sig]?.error ?? (unpriced.line.product.pricing_mode === "negotiable" && unpriced.requested == null ? `Enter the agreed price for ${unpriced.line.product.name}.` : "Waiting for item prices.")
+    : short ? `Not enough stock for ${short.line.product.name}.`
+    : cart.lines.some((l) => !rules.allow_alternate_units && !l.unit.is_base) ? "This sales flow only sells base units. Change the unit."
+    : discountValue > subtotal ? "Discount is more than the subtotal."
+    : rules.max_discount_percent != null && discountValue * 100 > subtotal * Number(rules.max_discount_percent) ? `Discount is limited to ${Number(rules.max_discount_percent)}%.`
     : payLater && !customer ? "Select a customer to charge the balance to their account."
     : !customerOk ? "This sales flow requires a customer."
     : remaining > 0 && !shortfallOk && !payLater ? `Payment is short by ${money(remaining)}.`
@@ -2258,7 +2298,7 @@ export function PosScreen() {
       attempt.current = {};
       cart.clear();
       setCheckoutOpen(false);
-      Alert.alert("Sale complete", `Sale #${sale?.id ?? ""} · Total ${money(sale?.total_amount ?? total)}${change > 0 ? ` · Change ${money(change)}` : ""}`);
+      Alert.alert("Sale complete", `${sale?.receipt?.receipt_number ?? `Sale #${sale?.id ?? ""}`} · Total ${money(sale?.total_amount ?? total)}${change > 0 ? ` · Change ${money(change)}` : ""}`);
     } catch (e) {
       const first = e.errors ? Object.values(e.errors).flat()[0] : null;
       setCheckoutError(first || e.message || "The sale could not be completed.");
@@ -2276,7 +2316,8 @@ export function PosScreen() {
       {cart.lines.length ? <Pressable onPress={() => cart.clear()} style={{ paddingHorizontal: 10, paddingVertical: 7, borderRadius: 10, borderWidth: 1, borderColor: theme.border }}><Text style={{ color: theme.coral, fontFamily: fontFamily.semibold, fontSize: 12 }}>Clear</Text></Pressable> : null}
     </View>
 
-    {branches.length > 1 ? <View style={{ marginBottom: 10 }}><Chips rows={branches} value={branchId} onChange={setBranchId} labelOf={(b) => b.name} theme={theme} /></View> : null}
+    {isFixedBranch && branches[0] ? <Text style={{ color: theme.muted, fontFamily: fontFamily.regular, fontSize: 12, marginBottom: 10 }}>Selling from: {branches[0].name}</Text> : null}
+    {!isFixedBranch && branches.length > 1 ? <View style={{ marginBottom: 10 }}><Chips rows={branches} value={branchId} onChange={(id) => { if (String(id) !== String(branchId)) cart.clear(); setBranchId(String(id)); }} labelOf={(b) => b.name} theme={theme} /></View> : null}
     {workflows.length > 1 ? <View style={{ marginBottom: 10 }}><Chips rows={workflows} value={workflowId} onChange={setWorkflowId} labelOf={(w) => w.name} valueOf={(w) => String(w.id ?? "standard")} theme={theme} /></View> : null}
 
     <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -2317,17 +2358,17 @@ export function PosScreen() {
     <Sheet visible={checkoutOpen} tall title={`Checkout · ${cart.lines.length} item${cart.lines.length === 1 ? "" : "s"}`} close={() => setCheckoutOpen(false)}>
       {cart.lines.map((line) => <Card key={line.key} style={{ padding: 11 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          <View style={{ flex: 1 }}><Text style={{ color: theme.text, fontFamily: fontFamily.semibold, fontSize: 13 }} numberOfLines={1}>{line.product.name}</Text><Text style={{ color: theme.muted, fontFamily: fontFamily.regular, fontSize: 11, marginTop: 2 }}>{line.variant ? `${variantLabel(line.variant)} · ` : ""}{line.unit?.unit?.name || line.unit?.unit?.symbol || "Unit"} · {money(linePrice(line))}</Text></View>
+          <View style={{ flex: 1 }}><Text style={{ color: theme.text, fontFamily: fontFamily.semibold, fontSize: 13 }} numberOfLines={1}>{line.product.name}</Text><Text style={{ color: theme.muted, fontFamily: fontFamily.regular, fontSize: 11, marginTop: 2 }}>{line.variant ? `${variantLabel(line.variant)} · ` : ""}{line.unit?.unit?.name || line.unit?.unit?.symbol || "Unit"} · {money(priceOf(line))}</Text></View>
           <Pressable accessibilityLabel={`Remove ${line.product.name}`} onPress={() => cart.setQuantity(line.key, 0)} style={{ width: 32, height: 32, borderRadius: 10, borderWidth: 1, borderColor: `${theme.coral}55`, alignItems: "center", justifyContent: "center" }}><Trash2 size={14} color={theme.coral} /></Pressable>
         </View>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginTop: 9 }}>
           <Pressable onPress={() => cart.setQuantity(line.key, line.quantity - 1)} style={{ width: 34, height: 34, borderRadius: 10, borderWidth: 1, borderColor: theme.border, alignItems: "center", justifyContent: "center" }}><Minus size={15} color={theme.text} /></Pressable>
           <QtyInput quantity={line.quantity} onCommit={(v) => cart.setQuantity(line.key, v)} style={{ flex: 1, minHeight: 38, borderRadius: 10, borderWidth: 1, borderColor: theme.border, backgroundColor: theme.field, textAlign: "center", color: theme.text, fontFamily: fontFamily.semibold }} />
           <Pressable onPress={() => cart.setQuantity(line.key, line.quantity + 1)} style={{ width: 34, height: 34, borderRadius: 10, borderWidth: 1, borderColor: theme.border, alignItems: "center", justifyContent: "center" }}><Plus size={15} color={theme.text} /></Pressable>
-          <Text style={{ color: theme.text, fontFamily: fontFamily.bold, fontSize: 13, minWidth: 74, textAlign: "right" }}>{money(linePrice(line) * line.quantity)}</Text>
+          <Text style={{ color: theme.text, fontFamily: fontFamily.bold, fontSize: 13, minWidth: 74, textAlign: "right" }}>{money(priceOf(line) * num(line.quantity))}</Text>
         </View>
-        {sellableUnits(line.product).length > 1 ? <View style={{ marginTop: 8 }}><Chips rows={sellableUnits(line.product)} value={line.unit?.id} onChange={(u) => cart.setUnit(line.key, sellableUnits(line.product).find((x) => String(x.id) === String(u)))} labelOf={(u) => `${u.unit?.name || u.unit?.symbol || "Unit"}${u.is_base ? "" : ` · ×${qty(u.conversion_factor)}`}`} theme={theme} /></View> : null}
-        <Field label="Unit price (optional override)" value={line.requestedPrice ?? ""} onChangeText={(v) => cart.setRequestedPrice(line.key, v)} keyboardType="decimal-pad" placeholder={String(linePrice(line))} />
+        {unitsFor(line.product, rules).length > 1 ? <View style={{ marginTop: 8 }}><Chips rows={unitsFor(line.product, rules)} value={line.unit?.id} onChange={(u) => cart.setUnit(line.key, sellableUnits(line.product).find((x) => String(x.id) === String(u)))} labelOf={(u) => `${u.unit?.name || u.unit?.symbol || "Unit"}${u.is_base ? "" : ` · ×${qty(u.conversion_factor)}`}`} theme={theme} /></View> : null}
+        {overrideAllowed(line.product, can) ? <Field label={line.product.pricing_mode === "negotiable" ? "Agreed unit price" : "Sale unit price"} value={line.requestedPrice ?? ""} onChangeText={(v) => cart.setRequestedPrice(line.key, v)} keyboardType="decimal-pad" placeholder={String(priceOf(line))} /> : null}
       </Card>)}
 
       {rules.allow_discount ? <Card><Field label="Discount amount" value={discount} onChangeText={setDiscount} keyboardType="decimal-pad" placeholder="0" />{rules.max_discount_percent != null ? <Text style={{ color: theme.muted, fontFamily: fontFamily.regular, fontSize: 11, marginTop: -4, marginBottom: 8 }}>Max {rules.max_discount_percent}% in this sales flow.</Text> : null}</Card> : null}
@@ -2340,7 +2381,7 @@ export function PosScreen() {
         </View>}
       </Card> : null}
 
-      {(rules.allow_credit || rules.allow_partial) && rules.customer_mode !== "hidden" ? <Card style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+      {rules.allow_credit && customer ? <Card style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
         <View style={{ flex: 1 }}><Text style={{ color: theme.text, fontFamily: fontFamily.semibold, fontSize: 13 }}>Pay later</Text><Text style={{ color: theme.muted, fontFamily: fontFamily.regular, fontSize: 11, marginTop: 2 }}>Leave a balance on the customer's account.</Text></View>
         <Pressable onPress={() => { if (customer || !payLater) setPayLater((v) => !v); }} style={{ width: 46, height: 27, borderRadius: 14, backgroundColor: payLater ? theme.primary : theme.border, justifyContent: "center", paddingHorizontal: 3 }}><View style={{ width: 21, height: 21, borderRadius: 11, backgroundColor: "#fff", alignSelf: payLater ? "flex-end" : "flex-start" }} /></Pressable>
       </Card> : null}
@@ -2357,7 +2398,7 @@ export function PosScreen() {
       </Card> : null}
 
       <Card>
-        <View style={{ flexDirection: "row", justifyContent: "space-between", paddingVertical: 4 }}><Text style={{ color: theme.muted, fontFamily: fontFamily.regular, fontSize: 13 }}>Subtotal</Text><Text style={{ color: theme.text, fontFamily: fontFamily.semibold, fontSize: 13 }}>{money(cart.subtotal)}</Text></View>
+        <View style={{ flexDirection: "row", justifyContent: "space-between", paddingVertical: 4 }}><Text style={{ color: theme.muted, fontFamily: fontFamily.regular, fontSize: 13 }}>Subtotal</Text><Text style={{ color: theme.text, fontFamily: fontFamily.semibold, fontSize: 13 }}>{money(subtotal)}</Text></View>
         {discountValue > 0 ? <View style={{ flexDirection: "row", justifyContent: "space-between", paddingVertical: 4 }}><Text style={{ color: theme.muted, fontFamily: fontFamily.regular, fontSize: 13 }}>Discount</Text><Text style={{ color: theme.coral, fontFamily: fontFamily.semibold, fontSize: 13 }}>− {money(discountValue)}</Text></View> : null}
         <View style={{ flexDirection: "row", justifyContent: "space-between", paddingVertical: 4, borderTopWidth: 1, borderTopColor: theme.border, marginTop: 4 }}><Text style={{ color: theme.text, fontFamily: fontFamily.bold, fontSize: 15 }}>Total</Text><Text style={{ color: theme.primaryDark, fontFamily: fontFamily.extraBold, fontSize: 17 }}>{money(total)}</Text></View>
         {!payLater ? <>
@@ -2377,9 +2418,193 @@ export function PosScreen() {
 
 
 ============================================================
-MOBILE — barcode scanner sheet
+FILE: solvera-retail-mobile/src/features/sales/SalesWorkflowsScreen.js
+============================================================
+
+import { useCallback, useState } from "react";
+import { ActivityIndicator, Alert, Pressable, ScrollView, Switch, Text, TextInput, View } from "react-native";
+import { SafeAreaView } from "react-native-safe-area-context";
+import { useFocusEffect, useRouter } from "expo-router";
+import { useAuth } from "../../contexts/AuthContext";
+import apiService from "../../services/api";
+import { fontFamily, useTheme } from "../../theme";
+
+const METHODS = [["cash", "Cash"], ["card", "Card"], ["mobile_wallet", "Mobile wallet"], ["bank_transfer", "Bank transfer"]];
+const CUSTOMER = [["hidden", "Don't ask"], ["optional", "Optional"], ["required", "Required"]];
+const rows = (v) => (Array.isArray(v) ? v : v?.branches ?? v?.data ?? []);
+const blank = () => ({ name: "", branch_id: null, is_default: false, is_active: true, rules: { customer_mode: "optional", allow_discount: true, max_discount_percent: null, allowed_payment_methods: METHODS.map(([k]) => k), allow_partial: false, allow_credit: false, allow_alternate_units: false } });
+
+function summary({ rules: r }) {
+  return [
+    r.customer_mode === "required" ? "Customer required" : r.customer_mode === "hidden" ? "No customer step" : "Customer optional",
+    r.allow_discount ? (r.max_discount_percent != null ? `discounts up to ${Number(r.max_discount_percent)}%` : "discounts allowed") : "no discounts",
+    METHODS.filter(([k]) => r.allowed_payment_methods.includes(k)).map(([, l]) => l).join(", "),
+    r.allow_credit ? "credit sales" : r.allow_partial ? "part payment" : "paid in full",
+  ].join(". ") + ".";
+}
+
+export default function SalesWorkflowsScreen() {
+  const theme = useTheme();
+  const router = useRouter();
+  const { token } = useAuth();
+  const [list, setList] = useState([]);
+  const [branches, setBranches] = useState([]);
+  const [form, setForm] = useState(null);
+  const [busy, setBusy] = useState(true);
+  const [error, setError] = useState("");
+
+  const load = useCallback(async () => {
+    setBusy(true); setError("");
+    try {
+      setList(rows(await apiService.getSalesWorkflows(token)));
+      setBranches(rows(await apiService.getBranches(token).catch(() => [])));
+    } catch (e) { setError(e.message || "Couldn't load sales flows."); }
+    finally { setBusy(false); }
+  }, [token]);
+  useFocusEffect(useCallback(() => { load(); }, [load]));
+
+  const text = (size = 13, color = theme.text, family = fontFamily.medium) => ({ color, fontSize: size, fontFamily: family });
+  const box = { borderWidth: 1, borderColor: theme.border, backgroundColor: theme.surface, borderRadius: 14, padding: 13, marginBottom: 10 };
+  const input = { ...box, ...text(14), backgroundColor: theme.field, padding: 11 };
+  const set = (patch) => setForm((f) => ({ ...f, ...patch }));
+  const rule = (patch) => setForm((f) => ({ ...f, rules: { ...f.rules, ...patch } }));
+
+  const button = (label, onPress, solid = true, color = theme.primaryDark) => (
+    <Pressable accessibilityRole="button" disabled={busy} onPress={onPress} style={{ minHeight: 46, borderRadius: 13, borderWidth: 1, borderColor: color, backgroundColor: solid ? color : "transparent", alignItems: "center", justifyContent: "center", marginBottom: 10, opacity: busy ? 0.6 : 1 }}>
+      <Text style={text(14, solid ? "#fff" : color, fontFamily.bold)}>{label}</Text>
+    </Pressable>
+  );
+  const chips = (options, isOn, onPress) => (
+    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginBottom: 12 }}>
+      {options.map(([key, label]) => (
+        <Pressable key={String(key)} accessibilityRole="button" accessibilityState={{ selected: isOn(key) }} onPress={() => onPress(key)} style={{ paddingHorizontal: 12, paddingVertical: 9, borderRadius: 18, borderWidth: 1, borderColor: isOn(key) ? theme.primary : theme.border, backgroundColor: isOn(key) ? theme.soft : theme.field }}>
+          <Text style={text(12)}>{label}</Text>
+        </Pressable>
+      ))}
+    </View>
+  );
+  const toggle = (label, value, onChange) => (
+    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", minHeight: 44 }}>
+      <Text style={[text(), { flex: 1 }]}>{label}</Text>
+      <Switch accessibilityLabel={label} value={Boolean(value)} onValueChange={onChange} trackColor={{ true: theme.primary, false: theme.border }} />
+    </View>
+  );
+  const heading = (label) => <Text style={[text(12, theme.textSoft, fontFamily.semibold), { marginBottom: 6 }]}>{label}</Text>;
+
+  async function run(action) {
+    setBusy(true); setError("");
+    try { await action(); setForm(null); await load(); }
+    catch (e) { setError(Object.values(e.errors ?? {}).flat()[0] || e.message || "That didn't save. Try again."); setBusy(false); }
+  }
+
+  function save() {
+    const r = form.rules;
+    const max = String(r.max_discount_percent ?? "").trim();
+    if (!form.name.trim()) return setError("Give the flow a name.");
+    if (!r.allowed_payment_methods.length) return setError("Pick at least one payment method.");
+    if (max && !(Number(max) >= 0 && Number(max) <= 100)) return setError("Maximum discount must be 0 to 100.");
+    const body = { name: form.name.trim(), branch_id: form.branch_id, is_default: Boolean(form.is_default), is_active: Boolean(form.is_active), rules: { ...r, max_discount_percent: max ? Number(max) : null } };
+    run(() => (form.id ? apiService.updateSalesWorkflow(token, form.id, body) : apiService.createSalesWorkflow(token, body)));
+  }
+
+  const remove = () => Alert.alert("Delete sales flow?", `"${form.name}" will be removed. Past sales keep their rules.`, [
+    { text: "Cancel", style: "cancel" },
+    { text: "Delete", style: "destructive", onPress: () => run(() => apiService.deleteSalesWorkflow(token, form.id)) },
+  ]);
+
+  const r = form?.rules;
+  return (
+    <SafeAreaView style={{ flex: 1, backgroundColor: theme.page }}>
+      <ScrollView contentContainerStyle={{ padding: 16 }} keyboardShouldPersistTaps="handled">
+        <Pressable onPress={() => { setError(""); form ? setForm(null) : router.back(); }} style={{ paddingVertical: 8 }}><Text style={text(13, theme.primaryDark)}>{form ? "Cancel" : "Back"}</Text></Pressable>
+        <Text style={[text(22, theme.text, fontFamily.extraBold), { marginBottom: 12 }]}>{form ? (form.id ? "Edit sales flow" : "New sales flow") : "Sales flows"}</Text>
+        {error ? <Text accessibilityRole="alert" style={[text(12, theme.coral), { marginBottom: 10 }]}>{error}</Text> : null}
+
+        {!form ? <>
+          {button("New sales flow", () => { setError(""); setForm(blank()); })}
+          {busy ? <ActivityIndicator color={theme.primary} /> : list.map((w) => {
+            const full = { ...blank(), ...w, rules: { ...blank().rules, ...w.rules } };
+            return (
+              <Pressable key={w.id} onPress={() => { setError(""); setForm(full); }} style={[box, { opacity: full.is_active ? 1 : 0.55 }]}>
+                <Text style={text(15, theme.text, fontFamily.bold)}>{w.name}{full.is_default ? " (default)" : ""}</Text>
+                <Text style={[text(11, theme.primaryDark), { marginTop: 2 }]}>{branches.find((b) => b.id === w.branch_id)?.name ?? (w.branch_id ? "One branch" : "All branches")}{full.is_active ? "" : ", turned off"}</Text>
+                <Text style={[text(12, theme.muted, fontFamily.regular), { marginTop: 6 }]}>{summary(full)}</Text>
+              </Pressable>
+            );
+          })}
+          {!busy && !list.length ? <Text style={text(13, theme.muted)}>The POS is using the built-in Standard flow. Create one to change what cashiers can do.</Text> : null}
+        </> : <>
+          <TextInput accessibilityLabel="Flow name" placeholder="Flow name, e.g. Wholesale counter" placeholderTextColor={theme.muted} value={form.name} maxLength={100} onChangeText={(name) => set({ name })} style={input} />
+          {heading("Used at")}
+          {chips([[null, "All branches"], ...branches.map((b) => [b.id, b.name])], (k) => form.branch_id === k, (branch_id) => set({ branch_id }))}
+          {heading("Customer")}
+          {chips(CUSTOMER, (k) => r.customer_mode === k, (k) => rule({ customer_mode: k, ...(k === "hidden" ? { allow_partial: false, allow_credit: false } : {}) }))}
+          {heading("Payment methods")}
+          {chips(METHODS, (k) => r.allowed_payment_methods.includes(k), (k) => rule({ allowed_payment_methods: r.allowed_payment_methods.includes(k) ? r.allowed_payment_methods.filter((m) => m !== k) : [...r.allowed_payment_methods, k] }))}
+          <View style={box}>
+            {toggle("Allow discounts", r.allow_discount, (v) => rule({ allow_discount: v }))}
+            {r.allow_discount ? <TextInput accessibilityLabel="Maximum discount percent" placeholder="Maximum discount % (blank for no limit)" placeholderTextColor={theme.muted} keyboardType="decimal-pad" value={String(r.max_discount_percent ?? "")} onChangeText={(v) => rule({ max_discount_percent: v })} style={input} /> : null}
+            {r.customer_mode !== "hidden" ? <>
+              {toggle("Allow part payment", r.allow_partial, (v) => rule({ allow_partial: v }))}
+              {toggle("Allow credit (pay later)", r.allow_credit, (v) => rule({ allow_credit: v }))}
+            </> : null}
+            {toggle("Sell in other units (box, pack)", r.allow_alternate_units, (v) => rule({ allow_alternate_units: v }))}
+            {toggle("Use as default", form.is_default, (is_default) => set({ is_default }))}
+            {toggle("Active", form.is_active, (is_active) => set({ is_active }))}
+          </View>
+          {button(busy ? "Saving…" : "Save sales flow", save)}
+          {form.id ? button("Delete sales flow", remove, false, theme.coral) : null}
+        </>}
+      </ScrollView>
+    </SafeAreaView>
+  );
+}
+
+
+============================================================
+FILE: solvera-retail-mobile/src/hooks/useBranchFilter.js
+============================================================
+
+import { useEffect, useState } from "react";
+import { useAuth } from "../contexts/AuthContext";
+import apiService from "../services/api";
+
+// Branch filter for sales screens: shop owners only, and only when the
+// shop actually has more than one branch. "" means all branches.
+export default function useBranchFilter() {
+  const { token, role } = useAuth();
+  const isOwner = role === "shop_owner" || role === "superadmin";
+  const [branches, setBranches] = useState([]);
+  const [branchId, setBranchId] = useState("");
+
+  useEffect(() => {
+    if (!isOwner || !token) { setBranches([]); setBranchId(""); return; }
+    let active = true;
+    apiService.getBranches(token)
+      .then((raw) => {
+        if (!active) return;
+        const source = Array.isArray(raw?.branches) ? raw.branches : Array.isArray(raw?.data) ? raw.data : Array.isArray(raw) ? raw : [];
+        const list = source.filter((b) => b && b.id != null);
+        setBranches(list);
+      })
+      .catch(() => { if (active) setBranches([]); });
+    return () => { active = false; };
+  }, [token, isOwner]);
+
+  return {
+    branches,
+    branchId,
+    setBranchId,
+    showFilter: isOwner && branches.length > 1,
+    branchParam: branchId ? { branch_id: branchId } : {},
+  };
+}
+
+
+============================================================
 FILE: solvera-retail-mobile/src/features/common/BarcodeScanner.js
 ============================================================
+
 import { useEffect, useRef, useState } from "react";
 import { Modal, Pressable, Text, View } from "react-native";
 import { CameraView, useCameraPermissions } from "expo-camera";
@@ -2457,11 +2682,3 @@ export default function BarcodeScanner({ visible, onClose, onScan }) {
 }
 
 
-============================================================
-NOTES
-- Web PosPage.jsx is the full POS: product search, barcode scan, cart, customer select,
-  sales-workflow rules (customer mode, discounts, payment methods, credit/partial),
-  split payments, cash quick-amounts, offline queue fallback, checkout via POST /pos/sales.
-- Mobile PosScreen.js mirrors it: SearchPill + BarcodeScanner sheet, unit/variant picker,
-  cart, checkout; uses apiService.completeSale -> POST /api/v1/pos/sales.
-- Mobile has no offline queue yet; web queues sales in IndexedDB when offline.

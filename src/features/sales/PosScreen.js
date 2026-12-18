@@ -95,7 +95,7 @@ export function PosScreen() {
 
   const [products, setProducts] = useState([]);
   const [branches, setBranches] = useState([]);
-  const [branchMode, setBranchMode] = useState(false);
+  const [branchError, setBranchError] = useState("");
   const [branchId, setBranchId] = useState(String(ownBranchId));
   const [workflows, setWorkflows] = useState([]);
   const [workflowId, setWorkflowId] = useState("");
@@ -126,31 +126,36 @@ export function PosScreen() {
   const workflow = workflows.find((w) => wfKey(w) === String(workflowId)) ?? workflows.find((w) => w.is_default) ?? workflows[0] ?? { id: null, name: "Standard", rules: DEFAULT_RULES };
 
   const loadBranches = useCallback(async () => {
-    if (!can("branches.view")) return { list: [], branchMode: false };
+    if (isFixedBranch) {
+      // The assigned branch comes from the session; no API call needed.
+      setBranchError("");
+      return [{ id: fixedBranchId, name: user?.staff?.branch?.name ?? user?.branch?.name ?? `Branch ${fixedBranchId}` }];
+    }
     try {
       const raw = await apiService.getBranches(token);
-      let list = branchOptions(raw, user);
-      if (isFixedBranch) list = list.filter((row) => String(row.id) === String(fixedBranchId));
-      return { list, branchMode: Boolean(raw?.branch_mode_enabled) };
-    } catch { return { list: [], branchMode: false }; }
-  }, [token, can, user, isFixedBranch, fixedBranchId]);
+      const list = branchOptions(raw, user);
+      setBranchError("");
+      return list;
+    } catch (e) {
+      setBranchError(e.message || "Couldn't load branches.");
+      return [];
+    }
+  }, [token, user, isFixedBranch, fixedBranchId]);
 
   const load = useCallback(async (pull = false) => {
     if (pull) setRefreshing(true); else setLoading(true);
     setError("");
+    // Branches load independently so a product failure can't hide the picker.
+    const b = await loadBranches();
+    setBranches(b);
+    // Resolve the effective branch locally so the first product fetch is already scoped.
+    const resolved = (branchId && b.some((row) => String(row.id) === String(branchId))) ? String(branchId)
+      : (ownBranchId && b.some((row) => String(row.id) === String(ownBranchId))) ? String(ownBranchId)
+      : String(b[0]?.id ?? ownBranchId ?? "");
+    setBranchId(resolved);
     try {
-      const [p, b] = await Promise.all([
-        apiService.getProducts(token, { status: "active", include_units: 1, per_page: 100, branch_id: branchId || undefined, search: debouncedProductSearch.trim() || undefined }),
-        loadBranches(),
-      ]);
+      const p = await apiService.getProducts(token, { status: "active", include_units: 1, per_page: 100, branch_id: resolved || undefined, search: debouncedProductSearch.trim() || undefined });
       setProducts(rowsOf(p, "products"));
-      setBranches(b.list);
-      setBranchMode(b.branchMode);
-      setBranchId((current) => {
-        if (current && b.list.some((row) => String(row.id) === current)) return current;
-        if (ownBranchId && b.list.some((row) => String(row.id) === String(ownBranchId))) return String(ownBranchId);
-        return String(b.list[0]?.id ?? ownBranchId ?? "");
-      });
     } catch (e) {
       setError(e.message || "Couldn't load products.");
     } finally {
@@ -371,8 +376,9 @@ export function PosScreen() {
       {cart.lines.length ? <Pressable onPress={() => cart.clear()} style={{ paddingHorizontal: 10, paddingVertical: 7, borderRadius: 10, borderWidth: 1, borderColor: theme.border }}><Text style={{ color: theme.coral, fontFamily: fontFamily.semibold, fontSize: 12 }}>Clear</Text></Pressable> : null}
     </View>
 
-    {isFixedBranch && branches[0] ? <Text style={{ color: theme.muted, fontFamily: fontFamily.regular, fontSize: 12, marginBottom: 10 }}>Selling from: {branches[0].name}</Text> : null}
-    {!isFixedBranch && branchMode && branches.length > 1 ? <View style={{ marginBottom: 10 }}><Chips rows={branches} value={branchId} onChange={(id) => { if (String(id) !== String(branchId)) cart.clear(); setBranchId(String(id)); }} labelOf={(b) => b.name} theme={theme} /></View> : null}
+    {isFixedBranch ? <Text style={{ color: theme.muted, fontFamily: fontFamily.regular, fontSize: 12, marginBottom: 10 }}>Selling from: {branches[0]?.name ?? user?.staff?.branch?.name ?? user?.branch?.name ?? "Assigned branch"}</Text> : null}
+    {!isFixedBranch && branchError ? <Text style={{ color: theme.coral, fontFamily: fontFamily.regular, fontSize: 12, marginBottom: 10 }}>{branchError}</Text> : null}
+    {!isFixedBranch && branches.length > 1 ? <View style={{ marginBottom: 10 }}><Chips rows={branches} value={branchId} onChange={(id) => { if (String(id) !== String(branchId)) cart.clear(); setBranchId(String(id)); }} labelOf={(b) => b.name} theme={theme} /></View> : null}
     {workflows.length > 1 ? <View style={{ marginBottom: 10 }}><Chips rows={workflows} value={workflowId} onChange={setWorkflowId} labelOf={(w) => w.name} valueOf={(w) => String(w.id ?? "standard")} theme={theme} /></View> : null}
 
     <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
