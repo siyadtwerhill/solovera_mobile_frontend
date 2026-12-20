@@ -107,6 +107,18 @@ export function AuthProvider({ children }) {
     }
   }, [finishAuth]);
 
+  const refreshUser = useCallback(async () => {
+    if (!session?.token) return;
+    try {
+      const user = await apiService.getUser(session.token);
+      if (!user) return;
+      const role = session.role ?? user.role ?? null;
+      const next = { ...session, user: { ...user, role }, role };
+      await writeStoredSession(JSON.stringify(next));
+      setSession(next);
+    } catch { /* keep the existing session on failure */ }
+  }, [session]);
+
   const logout = useCallback(async () => {
     if (session?.token) {
       try { await apiService.logout(session.token); } catch { /* always clear the local session */ }
@@ -123,8 +135,9 @@ export function AuthProvider({ children }) {
     isAuthenticated: Boolean(session?.token),
     login,
     register,
+    refreshUser,
     logout,
-  }), [session, booting, login, register, logout]);
+  }), [session, booting, login, register, refreshUser, logout]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

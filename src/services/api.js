@@ -59,6 +59,7 @@ const apiService = {
     method: "POST", body: { owner_name, shop_name, email, password },
   }),
   getUser: (token) => request(`${API_V1_BASE_URL}/user`, { token }),
+  updateProfile: (token, formData) => request(`${API_V1_BASE_URL}/profile`, { method: "POST", token, body: formData }),
   getDashboard: (token, params = {}) => {
     const query = new URLSearchParams(params).toString();
     return request(`${API_V1_BASE_URL}/dashboard${query ? `?${query}` : ""}`, { token });
@@ -252,6 +253,9 @@ const apiService = {
     body.append("proof", file);
     return request(`${API_V1_BASE_URL}/subscription/payments/${id}/proof`, { method: "POST", token, body });
   },
+  // Shop settings
+  getShopSettings: (token) => request(`${API_V1_BASE_URL}/settings`, { token }),
+  updateFeatureSettings: (token, features) => request(`${API_V1_BASE_URL}/settings/features`, { method: "PUT", token, body: features }),
   logout: (token) => request(`${API_V1_BASE_URL}/logout`, { method: "POST", token }),
   authed: (token, path, options = {}) => request(`${API_V1_BASE_URL}${path.startsWith("/") ? path : `/${path}`}`, { ...options, token }),
 };

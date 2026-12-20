@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Alert, Modal, Pressable, ScrollView, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter } from "expo-router";
-import { BarChart3, Building2, ChevronRight, CircleHelp, Info, KeyRound, Palette, Receipt, Users, X } from "lucide-react-native";
+import { BarChart3, Building2, ChevronRight, CircleHelp, Info, KeyRound, Languages, Palette, Receipt, Users, X } from "lucide-react-native";
 import { useAuth } from "../../../src/contexts/AuthContext";
 import { usePermissions } from "../../../src/hooks/usePermissions";
 import { PlanTag, showUpgradeAlert } from "../../../src/features/common/Ui";
@@ -30,6 +30,7 @@ export default function ProfileScreen() {
 
   const rows = [
     { title: "Appearance", icon: Palette, value: MODES.find((m) => m.id === themeMode)?.label, onPress: () => setOpen(true) },
+    { title: "Language", icon: Languages, onPress: () => router.push("/(app)/language") },
     feature("Employees", Users, "/(app)/employees", "employees.view", "employees"),
     feature("Branches", Building2, "/(app)/branches", "branches.view", "branches"),
     feature("Roles & Permissions", KeyRound, "/(app)/roles", "employees.roles.view", "employees"),

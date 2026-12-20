@@ -1,16 +1,43 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, FlatList, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as Sharing from 'expo-sharing';
 import { Download } from 'lucide-react-native';
 import { useLocalSearchParams } from 'expo-router';
 import apiService from '../../services/api';
+import { fontFamily, useTheme } from '../../theme';
 import { formatValue, labelFor, presetRange, rangeError, titleKeyFor } from './reportFormat';
 
-const C = { navy: '#10243B', emerald: '#15966B', deep: '#08734F', slate: '#64748B', bg: '#F5F7F8', white: '#FFFFFF', line: '#E2E8F0', error: '#B93C30' };
 const PRESETS = [['today', 'Today'], ['week', 'This week'], ['month', 'This month'], ['lastMonth', 'Last month']];
 
-function Chips({ items, selected, onSelect }) {
+const createStyles = (theme) => StyleSheet.create({
+  screen: { flex: 1, backgroundColor: theme.page },
+  content: { padding: 16, paddingBottom: 40 },
+  header: { gap: 10, marginBottom: 12 },
+  chips: { gap: 8 },
+  chip: { paddingHorizontal: 14, paddingVertical: 9, borderRadius: 20, backgroundColor: theme.surface, borderWidth: 1, borderColor: theme.border },
+  chipOn: { backgroundColor: theme.primary, borderColor: theme.primary },
+  chipText: { color: theme.text, fontSize: 13, fontFamily: fontFamily.medium },
+  chipTextOn: { color: theme.onPrimary, fontFamily: fontFamily.semibold },
+  dates: { flexDirection: 'row', gap: 8 },
+  input: { flex: 1, backgroundColor: theme.field, borderWidth: 1, borderColor: theme.border, borderRadius: 10, paddingHorizontal: 10, paddingVertical: 9, color: theme.text, fontFamily: fontFamily.regular },
+  apply: { backgroundColor: theme.primary, borderRadius: 10, paddingHorizontal: 14, justifyContent: 'center' },
+  applyText: { color: theme.onPrimary, fontFamily: fontFamily.semibold },
+  error: { color: theme.coral, backgroundColor: theme.surface, borderWidth: 1, borderColor: theme.coral, padding: 12, borderRadius: 10, fontFamily: fontFamily.medium },
+  note: { color: theme.text, backgroundColor: theme.soft, padding: 12, borderRadius: 10, fontFamily: fontFamily.regular },
+  titleRow: { flexDirection: 'row', alignItems: 'center', gap: 12, marginTop: 6 },
+  title: { color: theme.text, fontSize: 20, fontFamily: fontFamily.extraBold },
+  meta: { color: theme.muted, fontSize: 12, fontFamily: fontFamily.regular },
+  export: { flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: theme.primaryDark, borderRadius: 10, paddingHorizontal: 14, paddingVertical: 10 },
+  card: { backgroundColor: theme.surface, borderRadius: 12, padding: 14, marginBottom: 10, gap: 6, borderWidth: 1, borderColor: theme.border },
+  cardTitle: { color: theme.text, fontSize: 15, fontFamily: fontFamily.bold, marginBottom: 2 },
+  line: { flexDirection: 'row', justifyContent: 'space-between', gap: 12 },
+  lineLabel: { flex: 1, color: theme.muted, fontSize: 12, fontFamily: fontFamily.regular },
+  lineValue: { flex: 1, color: theme.text, fontSize: 13, fontFamily: fontFamily.medium, textAlign: 'right' },
+  empty: { textAlign: 'center', marginTop: 32 },
+});
+
+function Chips({ items, selected, onSelect, s }) {
   return (
     <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.chips}>
       {items.map(([value, label]) => {
@@ -25,7 +52,7 @@ function Chips({ items, selected, onSelect }) {
   );
 }
 
-function ReportRow({ row, family }) {
+function ReportRow({ row, family, s }) {
   const titleKey = titleKeyFor(row);
   const keys = Object.keys(row).filter((k) => k !== titleKey && k !== 'id' && !k.endsWith('_id'));
   return (
@@ -42,6 +69,8 @@ function ReportRow({ row, family }) {
 }
 
 export default function ReportsScreen({ token }) {
+  const theme = useTheme();
+  const s = useMemo(() => createStyles(theme), [theme]);
   const { family: familyParam } = useLocalSearchParams();
   const [catalog, setCatalog] = useState([]);
   const [branches, setBranches] = useState([]);
@@ -152,16 +181,16 @@ export default function ReportsScreen({ token }) {
 
   const header = (
     <View style={s.header}>
-      <Chips items={catalog.map((f) => [f.key, f.label])} selected={familyKey} onSelect={selectFamily} />
-      <Chips items={(family?.reports ?? []).map((r) => [r.slug, r.label])} selected={slug} onSelect={setSlug} />
-      <Chips items={PRESETS} selected={preset} onSelect={selectPreset} />
+      <Chips s={s} items={catalog.map((f) => [f.key, f.label])} selected={familyKey} onSelect={selectFamily} />
+      <Chips s={s} items={(family?.reports ?? []).map((r) => [r.slug, r.label])} selected={slug} onSelect={setSlug} />
+      <Chips s={s} items={PRESETS} selected={preset} onSelect={selectPreset} />
       <View style={s.dates}>
         {['from', 'to'].map((field) => (
-          <TextInput key={field} style={s.input} value={draft[field]} placeholder="YYYY-MM-DD" maxLength={10} keyboardType="numbers-and-punctuation" accessibilityLabel={`${field} date`} onChangeText={(text) => setDraft((d) => ({ ...d, [field]: text }))} />
+          <TextInput key={field} style={s.input} value={draft[field]} placeholder="YYYY-MM-DD" placeholderTextColor={theme.muted} maxLength={10} keyboardType="numbers-and-punctuation" accessibilityLabel={`${field} date`} onChangeText={(text) => setDraft((d) => ({ ...d, [field]: text }))} />
         ))}
         <Pressable onPress={applyDates} style={s.apply} accessibilityRole="button"><Text style={s.applyText}>Apply</Text></Pressable>
       </View>
-      {branches.length > 1 && <Chips items={[['', 'All branches'], ...branches.map((b) => [b.id, b.name])]} selected={branchId} onSelect={setBranchId} />}
+      {branches.length > 1 && <Chips s={s} items={[['', 'All branches'], ...branches.map((b) => [b.id, b.name])]} selected={branchId} onSelect={setBranchId} />}
 
       {!!error && (
         <Pressable onPress={catalog.length ? loadReport : loadCatalog}>
@@ -176,7 +205,7 @@ export default function ReportsScreen({ token }) {
           <Text style={s.meta}>{range.from} to {range.to}, {rows.length} rows</Text>
         </View>
         <Pressable onPress={exportCsv} disabled={!rows.length || exporting} style={[s.export, (!rows.length || exporting) && { opacity: 0.45 }]} accessibilityRole="button" accessibilityLabel="Export CSV">
-          {exporting ? <ActivityIndicator size="small" color={C.white} /> : <Download size={16} color={C.white} />}
+          {exporting ? <ActivityIndicator size="small" color={theme.onPrimary} /> : <Download size={16} color={theme.onPrimary} />}
           <Text style={s.applyText}>CSV</Text>
         </Pressable>
       </View>
@@ -189,40 +218,13 @@ export default function ReportsScreen({ token }) {
       contentContainerStyle={s.content}
       data={rows}
       keyExtractor={(row, index) => String(row.id ?? `${slug}-${index}`)}
-      renderItem={({ item }) => <ReportRow row={item} family={familyKey} />}
+      renderItem={({ item }) => <ReportRow row={item} family={familyKey} s={s} />}
       ListHeaderComponent={header}
       keyboardShouldPersistTaps="handled"
-      refreshControl={<RefreshControl refreshing={false} onRefresh={catalog.length ? loadReport : loadCatalog} />}
-      ListEmptyComponent={loading ? <ActivityIndicator color={C.emerald} style={s.empty} /> : error ? null : (
+      refreshControl={<RefreshControl refreshing={false} onRefresh={catalog.length ? loadReport : loadCatalog} tintColor={theme.primary} />}
+      ListEmptyComponent={loading ? <ActivityIndicator color={theme.primary} style={s.empty} /> : error ? null : (
         <Text style={[s.meta, s.empty]}>{catalog.length ? 'No results. Try a wider date range or another report.' : 'No reports are available for your account.'}</Text>
       )}
     />
   );
 }
-
-const s = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: C.bg },
-  content: { padding: 16, paddingBottom: 40 },
-  header: { gap: 10, marginBottom: 12 },
-  chips: { gap: 8 },
-  chip: { paddingHorizontal: 14, paddingVertical: 9, borderRadius: 20, backgroundColor: C.white, borderWidth: 1, borderColor: C.line },
-  chipOn: { backgroundColor: C.navy, borderColor: C.navy },
-  chipText: { color: C.navy, fontSize: 13 },
-  chipTextOn: { color: C.white, fontWeight: '600' },
-  dates: { flexDirection: 'row', gap: 8 },
-  input: { flex: 1, backgroundColor: C.white, borderWidth: 1, borderColor: C.line, borderRadius: 10, paddingHorizontal: 10, paddingVertical: 9, color: C.navy },
-  apply: { backgroundColor: C.emerald, borderRadius: 10, paddingHorizontal: 14, justifyContent: 'center' },
-  applyText: { color: C.white, fontWeight: '600' },
-  error: { color: C.error, backgroundColor: '#FDF0EE', padding: 12, borderRadius: 10 },
-  note: { color: C.navy, backgroundColor: '#FFF6DC', padding: 12, borderRadius: 10 },
-  titleRow: { flexDirection: 'row', alignItems: 'center', gap: 12, marginTop: 6 },
-  title: { color: C.navy, fontSize: 20, fontWeight: '700' },
-  meta: { color: C.slate, fontSize: 12 },
-  export: { flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: C.deep, borderRadius: 10, paddingHorizontal: 14, paddingVertical: 10 },
-  card: { backgroundColor: C.white, borderRadius: 12, padding: 14, marginBottom: 10, gap: 6 },
-  cardTitle: { color: C.navy, fontSize: 15, fontWeight: '700', marginBottom: 2 },
-  line: { flexDirection: 'row', justifyContent: 'space-between', gap: 12 },
-  lineLabel: { flex: 1, color: C.slate, fontSize: 12 },
-  lineValue: { flex: 1, color: C.navy, fontSize: 13, textAlign: 'right' },
-  empty: { textAlign: 'center', marginTop: 32 },
-});

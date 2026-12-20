@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Alert, Animated, Dimensions, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter } from "expo-router";
-import { BarChart3, Boxes, Building2, CalendarDays, ChevronDown, ChevronRight, CircleUserRound, CreditCard, KeyRound, LayoutDashboard, LifeBuoy, Package, Receipt, Search, Settings, ShoppingCart, Users, X } from "lucide-react-native";
+import { BarChart3, Boxes, Building2, CalendarDays, ChevronDown, ChevronRight, CircleUserRound, CreditCard, KeyRound, Languages, LayoutDashboard, LifeBuoy, Package, Receipt, Search, Settings, ShoppingCart, Users, X } from "lucide-react-native";
 import { useAuth } from "../contexts/AuthContext";
 import { usePermissions } from "../hooks/usePermissions";
 import { PlanTag, showUpgradeAlert } from "../features/common/Ui";
@@ -78,12 +78,12 @@ const FEATURE_GROUPS = [
     { key: "attendance_reports", title: "Attendance reports", permission: "attendance.report.view", route: "/(app)/reports?family=attendance" },
   ] },
   { key: "settings", title: "Shop settings", icon: Settings, ownerOnly: true, items: [
-    { key: "profile", title: "Shop profile", permission: null },
+    { key: "profile", title: "Shop profile", permission: null, route: "/(app)/shop-profile" },
     { key: "roles", title: "Roles and permissions", permission: "employees.roles.view", module: "employees", route: "/(app)/roles" },
     { key: "billing", title: "Subscription and billing", permission: null, route: "/(app)/subscription" },
-    { key: "feature_settings", title: "Shop features", permission: null },
+    { key: "feature_settings", title: "Shop features", permission: null, route: "/(app)/shop-features" },
     { key: "sales_flow", title: "Sales flows", permission: "sales.view", module: "sales", route: "/(app)/sales-flows" },
-    { key: "general_settings", title: "General settings", permission: null },
+    { key: "general_settings", title: "General settings", permission: null, route: "/(app)/general-settings" },
   ] },
 ];
 
@@ -181,6 +181,7 @@ export default function FeatureSidebar({ visible, onClose }) {
 
           <View style={[styles.footer, { borderTopColor: theme.border }]}>
             <Pressable onPress={() => { onClose(); router.push("/(app)/(tabs)/profile"); }} style={styles.footerAction}><CircleUserRound size={19} color={theme.primaryDark} /><Text style={{ color: theme.text, fontFamily: fontFamily.semibold, fontSize: 13 }}>Profile and preferences</Text></Pressable>
+            <Pressable onPress={() => { onClose(); router.push("/(app)/language"); }} style={styles.footerAction}><Languages size={19} color={theme.primaryDark} /><Text style={{ color: theme.text, fontFamily: fontFamily.semibold, fontSize: 13 }}>Language</Text></Pressable>
             {can("employees.roles.view") ? <Pressable onPress={() => { if (!hasModule("employees")) { showUpgradeAlert("Roles and permissions", planName); return; } onClose(); router.push("/(app)/roles"); }} style={styles.footerAction}><KeyRound size={19} color={theme.primaryDark} /><Text style={{ color: theme.text, fontFamily: fontFamily.semibold, fontSize: 13 }}>Roles and permissions</Text></Pressable> : null}
             <Pressable onPress={() => Alert.alert("Help and support", "Contact your shop administrator for help with your account.")} style={styles.footerAction}><LifeBuoy size={19} color={theme.muted} /><Text style={{ color: theme.textSoft, fontFamily: fontFamily.medium, fontSize: 13 }}>Help and support</Text></Pressable>
           </View>

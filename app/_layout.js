@@ -1,3 +1,4 @@
+import "../src/i18n";
 import { Slot } from "expo-router";
 import { useFonts } from "expo-font";
 import { ActivityIndicator, View } from "react-native";
